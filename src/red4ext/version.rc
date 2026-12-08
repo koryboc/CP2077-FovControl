@@ -2,10 +2,12 @@
 
 #include "winres.h"
 
-#define VER_FILEVERSION             2,50,0,0
-#define VER_FILEVERSION_STR         "2.50.0\0"
-#define VER_PRODUCTVERSION          2,50,0,0
-#define VER_PRODUCTVERSION_STR      "2.50.0\0"
+// FOVCONTROL_VERSION_* come from the project version in CMakeLists.txt, FOVCONTROL_BUILD_* from the
+// build time.
+#define VER_FILEVERSION         FOVCONTROL_VERSION_MAJOR,FOVCONTROL_VERSION_MINOR,FOVCONTROL_VERSION_PATCH,0
+#define VER_FILEVERSION_STR     FOVCONTROL_VERSION_STR "." FOVCONTROL_BUILD_STAMP_STR
+#define VER_PRODUCTVERSION      VER_FILEVERSION
+#define VER_PRODUCTVERSION_STR  FOVCONTROL_VERSION_STR
 
 LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
 
@@ -26,7 +28,7 @@ BEGIN
       VALUE "FileDescription", "FovControl RED4ext plugin\0"
       VALUE "FileVersion", VER_FILEVERSION_STR
       VALUE "InternalName", "FovControl\0"
-      VALUE "LegalCopyright", L"Copyright \x00AE Roy Bock 2026\0"
+      VALUE "LegalCopyright", L"Copyright \x00AE Roy Bock " FOVCONTROL_BUILD_YEAR_STR
       VALUE "OriginalFilename", "FovControl.dll\0"
       VALUE "ProductName", "FovControl\0"
       VALUE "ProductVersion", VER_PRODUCTVERSION_STR

@@ -4,9 +4,12 @@ public native class FovControl extends IScriptable {
 	public static native func ReleasePatching() -> Bool
 
 	public static native func IsLocked() -> Bool
-	public static native func Lock() -> Bool
-	public static native func Unlock() -> Bool
-	public static native func ToggleLock() -> Bool
+	public static native func Lock(opt id: String) -> Bool
+	public static native func Unlock(opt id: String) -> Bool
+	public static native func ToggleLock(opt id: String) -> Bool
+	public static native func GetLockOwners() -> array<String>
+
+	public static native func ForceFOV(cam: ref<IScriptable>, fov: Float, opt id: String) -> Bool
 
 	public static native func ConvertFormat(fov: Float, isSettingsFormat: Bool) -> Float
 
@@ -23,6 +26,12 @@ public func SetDisplayFOV(displayFov: Float) -> Void {
 		this.SetFOV(value);
 	}
 }
+
+@addMethod(CameraComponent)
+public func ForceFOV(fov: Float, opt id: String) -> Bool = FovControl.ForceFOV(this, fov, id);
+
+@addMethod(CameraComponent)
+public func ForceDisplayFOV(displayFov: Float, opt id: String) -> Bool = FovControl.ForceFOV(this, FovControl.ConvertFormat(displayFov, true), id);
 
 @if(ModuleExists("Codeware"))
 @addField(PlayerPuppet)
@@ -89,7 +98,14 @@ public class FovControlScheduler extends IScriptable {
 			return false;
 		}
 
-		if !FovControl.IsPatchingAllowed() || !FovControl.IsLocked() {
+		if !FovControl.IsPatchingAllowed() {
+			return false;
+		}
+
+		// Unlock() and Lock() below act on the "Default" owner. With any other
+		// owner present, Lock() would add "Default" and block that owner.
+		let owners = FovControl.GetLockOwners();
+		if ArraySize(owners) != 1 || !Equals(owners[0], "Default") {
 			return false;
 		}
 

@@ -15,14 +15,22 @@
 #include <RED4ext/Scripting/IScriptable.hpp>
 #include <RED4ext/Scripting/Stack.hpp>
 #include <RED4ext/Scripting/Utils.hpp>
+#include <RED4ext/Handle.hpp>
+#include <atomic>
+#include <cstdarg>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <string>
+#include <vector>
 #include <Windows.h>
 
-/// Native FOV utility exposed to REDscript.
-/// Provides:
-/// - FOV lock control via code patch
-/// - Conversion between internal and display FOV values
+// FOVCONTROL_VERSION_* come from the project version in CMakeLists.txt.
+#ifndef FOVCONTROL_VERSION_STR
+#error "FOVCONTROL_VERSION_STR is not defined, build through CMake"
+#endif
+
+// Native class that exposes the FOV lock, ForceFOV and the FOV conversion to REDscript.
 struct FovControl : RED4ext::IScriptable
 {
     /// Returns the RTTI type for FovControl.
@@ -36,7 +44,7 @@ RED4ext::CClass *FovControl::GetNativeType()
     return &s_type;
 }
 
-// Used to access RED4ext services (logger, etc.).
+// RED4ext services used by the plugin (logger and hooking).
 const RED4ext::v1::Sdk *g_sdk = nullptr;
 RED4ext::v1::PluginHandle g_handle = nullptr;
 
@@ -50,35 +58,103 @@ namespace
         float displayFov;
     };
 
-    constexpr const char* kVersionStr = "2.50.0";
+    // The engine runs this once per frame for each camera component. It blends SetFOV (+0x2C0),
+    // the camera update (+0x2BC), weights and the transition timer into the effective FOV at
+    // +0x410. It then copies that value to the render data at [+0x360]+0x40 and sets the
+    // dirty flag +0x40A. Every FOV source ends up here, and nothing else writes those fields.
+    // rcx holds the camera component. The wildcards cover a RIP-relative constant and a short
+    // jump distance, both of which can move between game builds.
+    constexpr const char *kFovResolvePattern =
+        "F3 0F 10 81 B8 02 00 00 "  // movss xmm0, [rcx+0x2B8]   weight of the camera update
+        "F3 0F 10 91 C0 02 00 00 "  // movss xmm2, [rcx+0x2C0]   SetFOV input
+        "F3 0F 10 1D ? ? ? ? "      // movss xmm3, [rip+?]       constant, presumably 1.0
+        "F3 0F 10 89 B4 02 00 00 "  // movss xmm1, [rcx+0x2B4]   second weight
+        "0F 28 E3 "                 // movaps xmm4, xmm3
+        "F3 0F 5C E0 "              // subss xmm4, xmm0          1 - weight
+        "F3 0F 59 81 BC 02 00 00 "  // mulss xmm0, [rcx+0x2BC]   weight * camera update input
+        "F3 0F 59 E2 "              // mulss xmm4, xmm2          (1 - weight) * SetFOV input
+        "F3 0F 58 E0 "              // addss xmm4, xmm0          blend of both inputs
+        "0F 28 C3 "                 // movaps xmm0, xmm3
+        "F3 0F 5C C1 "              // subss xmm0, xmm1          1 - second weight
+        "F3 0F 59 E1 "              // mulss xmm4, xmm1          blend * second weight
+        "F3 0F 59 C2 "              // mulss xmm0, xmm2          (1 - second weight) * SetFOV input
+        "F3 0F 10 91 24 04 00 00 "  // movss xmm2, [rcx+0x424]   transition timer
+        "F3 0F 58 E0 "              // addss xmm4, xmm0          resolved FOV
+        "0F 57 C0 "                 // xorps xmm0, xmm0
+        "0F 2F D0 "                 // comiss xmm2, xmm0
+        "77 ? "                     // ja ?                      transition still running
+        "0F 28 DC "                 // movaps xmm3, xmm4
+        "F3 0F 11 99 10 04 00 00 "  // movss [rcx+0x410], xmm3   effective FOV
+        "48 8B 91 60 03 00 00";     // mov rdx, [rcx+0x360]      render data
 
-    // Patched (locked) pattern.
-    constexpr uint8_t kPatOn[] = {
-        0x42, 0x08, 0x89, 0x41, 0x08, 0x0F, 0x10, 0x42,
-        0x10, 0x0F, 0x11, 0x41, 0x10, 0x8B, 0x42, 0x20,
-        0x90, 0x90, 0x90, 0x8B, 0x42, 0x24, 0x89, 0x41,
-        0x24, 0x8B, 0x42, 0x28, 0x89, 0x41, 0x28, 0x8B};
+    constexpr size_t kEffectiveFovOffset = 0x410;
+    constexpr size_t kRenderDataOffset = 0x360;
+    constexpr size_t kRenderFovOffset = 0x40;
+    constexpr size_t kRenderDirtyOffset = 0x40A;
 
-    // Original (unlocked) pattern.
-    constexpr uint8_t kPatOff[] = {
-        0x42, 0x08, 0x89, 0x41, 0x08, 0x0F, 0x10, 0x42,
-        0x10, 0x0F, 0x11, 0x41, 0x10, 0x8B, 0x42, 0x20,
-        0x89, 0x41, 0x20, 0x8B, 0x42, 0x24, 0x89, 0x41,
-        0x24, 0x8B, 0x42, 0x28, 0x89, 0x41, 0x28, 0x8B};
+    using FovResolve_t = void (*)(void *);
+    FovResolve_t g_fovResolveOriginal = nullptr;
+    bool g_hooked = false;
 
-    constexpr size_t kLen = sizeof(kPatOff);
-    constexpr size_t kDiff = 16;
+    std::atomic<bool> g_locked = false;
 
-    // Payloads for locked/unlocked state.
-    constexpr uint8_t kOn[] = {0x90, 0x90, 0x90};
-    constexpr uint8_t kOff[] = {0x89, 0x41, 0x20};
+    // Frozen FOV per camera component. Captured on the first
+    // resolve after the lock turns on, cleared when it turns off.
+    struct FrozenFov
+    {
+        void *component;
+        float fov;
+    };
 
-    // Resolved patch address (lazy init via EnsureTarget).
-    uint8_t *g_patch = nullptr;
+    constexpr size_t kMaxFrozen = 8;
+    FrozenFov g_frozen[kMaxFrozen] = {};
+    size_t g_frozenCount = 0;
+    std::atomic_flag g_frozenLock = ATOMIC_FLAG_INIT;
 
-    // Global patch enable flag.
-    // When false, no writes to the target location are performed.
+    // When false, Lock/Unlock/Toggle refuse to change the lock state.
     bool g_patchEnabled = true;
+
+    // IDs of all mods that currently hold the lock. Calls without an ID use kDefaultOwner. g_locked
+    // mirrors "not empty", so the per-frame FOV resolve does not need to take the owner lock.
+    constexpr const char *kDefaultOwner = "Default";
+    std::vector<std::string> g_owners;
+    std::atomic_flag g_ownerLock = ATOMIC_FLAG_INIT;
+
+    /// Holds g_ownerLock for the lifetime of the object.
+    struct OwnerGuard
+    {
+        OwnerGuard()
+        {
+            while (g_ownerLock.test_and_set(std::memory_order_acquire))
+                YieldProcessor();
+        }
+
+        ~OwnerGuard()
+        {
+            g_ownerLock.clear(std::memory_order_release);
+        }
+    };
+
+    /// Turn a script owner ID into the internal key.
+    /// \param id ID passed from REDscript, may be empty when the optional parameter was omitted.
+    /// \return The ID itself, or kDefaultOwner if it is empty.
+    std::string NormalizeId(const CString &id)
+    {
+        return id.Length() ? std::string(id.c_str(), id.Length()) : std::string(kDefaultOwner);
+    }
+
+    /// Check whether an owner currently holds the lock. The caller must hold g_ownerLock.
+    /// \param id Normalized owner ID.
+    /// \return true if the ID is in the owner list.
+    bool HasOwner(const std::string &id)
+    {
+        for (const auto &owner : g_owners)
+        {
+            if (owner == id)
+                return true;
+        }
+        return false;
+    }
 
     // FOV mapping table (monotonic).
     constexpr FovPair fovTable[] = {
@@ -120,11 +196,40 @@ namespace
         {163.36904910f, 170.0f},
         {172.18605040f, 175.0f}};
 
-    void LogError(const char* msg)
+    // The valid internal range is the table's range. Above
+    // its last entry the engine no longer renders cleanly.
+    constexpr float kMinFov = fovTable[0].internalFov;
+    constexpr float kMaxFov = fovTable[sizeof(fovTable) / sizeof(fovTable[0]) - 1].internalFov;
+
+    // Virtual FOV setter of camera components, reached by script SetFOV and
+    // the engine's camera update. It is only called through the vtable, so
+    // a plain C++ detour with the standard calling convention is safe here.
+    // rcx holds the camera component and xmm1 the new FOV.
+    constexpr const char *kSetFovPattern =
+        "8B 81 10 04 00 00 "        // mov eax, [rcx+0x410]      read effective FOV
+        "89 81 1C 04 00 00 "        // mov [rcx+0x41C], eax      keep it as previous FOV
+        "8B 81 20 04 00 00 "        // mov eax, [rcx+0x420]      read blend timer
+        "89 81 24 04 00 00 "        // mov [rcx+0x424], eax      keep it as well
+        "F3 0F 11 89 C0 02 00 00 "  // movss [rcx+0x2C0], xmm1   SetFOV input
+        "F3 0F 11 89 28 01 00 00 "  // movss [rcx+0x128], xmm1   FOV field
+        "C3";                       // ret
+
+    using SetFovSetter_t = void (*)(void *, float);
+    SetFovSetter_t g_setFovOriginal = nullptr;
+    bool g_setFovHooked = false;
+
+    /// Detour for the engine's virtual FOV setter that clamps the value to the supported range. The
+    /// engine accepts any value here, even 600, which breaks rendering. NaN ends up at the lower bound.
+    /// \param component Camera component the setter was called on.
+    /// \param fov Requested internal FOV.
+    void SetFovDetour(void *component, float fov)
     {
-        if (!g_sdk || !g_sdk->logger)
-            return;
-        g_sdk->logger->Error(g_handle, msg);
+        if (!(fov >= kMinFov))
+            fov = kMinFov;
+        else if (fov > kMaxFov)
+            fov = kMaxFov;
+
+        g_setFovOriginal(component, fov);
     }
 
     /// Locate the .text section of the main module.
@@ -154,157 +259,455 @@ namespace
         return false;
     }
 
-    /// Scan the .text section for an exact byte pattern.
-    /// \param pat Pattern bytes to search for.
-    /// \return Address of first match, or nullptr if not found.
-    uint8_t *FindPattern(const uint8_t *pat)
+    /// Scan the .text section for a byte pattern written as hex tokens, where "?" matches any byte.
+    /// \param pattern Pattern string, e.g. "48 8B ? 89".
+    /// \param count Number of matches found (scan continues after the first).
+    /// \return Address of the first match, or nullptr if not found.
+    uint8_t *FindPattern(const char *pattern, size_t &count)
     {
-        uint8_t *base = nullptr;
-        size_t size = 0;
+        count = 0;
 
-        if (!GetTextSection(base, size) || size < kLen)
-            return nullptr;
+        uint8_t bytes[256];
+        bool mask[256];
+        size_t len = 0;
 
-        const auto *end = base + size - kLen;
-
-        for (auto *cur = base; cur <= end; ++cur)
+        for (const char *p = pattern; *p && len < sizeof(bytes);)
         {
-            if (std::memcmp(cur, pat, kLen) == 0)
-                return cur;
+            if (*p == ' ')
+            {
+                ++p;
+                continue;
+            }
+
+            if (*p == '?')
+            {
+                bytes[len] = 0;
+                mask[len++] = false;
+                ++p;
+                continue;
+            }
+
+            bytes[len] = static_cast<uint8_t>(std::strtoul(p, nullptr, 16));
+            mask[len++] = true;
+            p += 2;
         }
 
-        return nullptr;
-    }
+        uint8_t *base = nullptr;
+        size_t size = 0;
+        if (!len || !GetTextSection(base, size) || size < len)
+            return nullptr;
 
-    /// Ensure that g_patch points to the patch location.
-    /// Tries both original (off) and already-patched (on) patterns.
-    /// \return true if resolved, false if pattern not found.
-    bool EnsureTarget()
-    {
-        if (g_patch)
-            return true;
-
-        uint8_t *p = FindPattern(kPatOff);
-        if (!p)
+        uint8_t *first = nullptr;
+        const auto *end = base + size - len;
+        for (auto *cur = base; cur <= end; ++cur)
         {
-            p = FindPattern(kPatOn);
-            if (!p)
+            size_t i = 0;
+            while (i < len && (!mask[i] || cur[i] == bytes[i]))
+                ++i;
+
+            if (i == len)
             {
-                LogError("EnsureTarget: failed to locate patch pattern");
-                return false;
+                if (!first)
+                    first = cur;
+                ++count;
             }
         }
 
-        g_patch = p + kDiff;
-        return true;
+        return first;
     }
 
-    /// Write exactly 3 bytes at the patch location with proper protection.
-    /// \param bytes Pointer to 3 bytes to write.
-    /// \return true on success, false on failure/invalid target.
-    bool Write3(const uint8_t *bytes)
-    {
-        if (!g_patchEnabled || !EnsureTarget())
-            return false;
+    CClass *g_fppCameraClass = nullptr;
+    CClass *g_tppCameraClass = nullptr;
 
-        DWORD oldProtect = 0;
-        if (!VirtualProtect(g_patch, 3, PAGE_EXECUTE_READWRITE, &oldProtect))
+    /// Check whether a camera component belongs to the player, either the FPP camera
+    /// or the vehicle TPP camera. The RTTI classes are looked up on the first call.
+    /// \param component Camera component to check.
+    /// \return true for player cameras, false for all other cameras.
+    bool IsPlayerCamera(void *component)
+    {
+        if (!g_fppCameraClass && !g_tppCameraClass)
         {
-            LogError("Write3: failed to change page protection for patching");
+            auto *rtti = CRTTISystem::Get();
+            g_fppCameraClass = rtti->GetClass("gameFPPCameraComponent");
+            g_tppCameraClass = rtti->GetClass("vehicleTPPCameraComponent");
+        }
+
+        auto *type = static_cast<IScriptable *>(component)->GetType();
+        return (g_fppCameraClass && type->IsA(g_fppCameraClass)) || (g_tppCameraClass && type->IsA(g_tppCameraClass));
+    }
+
+    /// Get the frozen FOV of a camera component. On the first call after the lock
+    /// turns on, the current effective FOV is captured and becomes the frozen value.
+    /// \param component Player camera component.
+    /// \return The frozen internal FOV.
+    float GetFrozenFov(void *component)
+    {
+        while (g_frozenLock.test_and_set(std::memory_order_acquire))
+            YieldProcessor();
+
+        float fov = *reinterpret_cast<float *>(static_cast<uint8_t *>(component) + kEffectiveFovOffset);
+        bool found = false;
+        for (size_t i = 0; i < g_frozenCount; ++i)
+        {
+            if (g_frozen[i].component == component)
+            {
+                fov = g_frozen[i].fov;
+                found = true;
+                break;
+            }
+        }
+
+        if (!found && g_frozenCount < kMaxFrozen)
+            g_frozen[g_frozenCount++] = {component, fov};
+
+        g_frozenLock.clear(std::memory_order_release);
+        return fov;
+    }
+
+    /// Forget all frozen FOV values, so the next lock captures fresh ones.
+    void ClearFrozenFov()
+    {
+        while (g_frozenLock.test_and_set(std::memory_order_acquire))
+            YieldProcessor();
+        g_frozenCount = 0;
+        g_frozenLock.clear(std::memory_order_release);
+    }
+
+    /// Called through the register-preserving thunk in place of the engine's
+    /// FOV resolve. While locked, the engine's value is never computed or
+    /// stored. The frozen value is written the same way the original tail does.
+    /// \param component Camera component whose FOV is resolved this frame.
+    extern "C" void FovResolveDetour(void *component)
+    {
+        if (!g_locked.load(std::memory_order_relaxed) || !component || !IsPlayerCamera(component))
+        {
+            g_fovResolveOriginal(component);
+            return;
+        }
+
+        auto *base = static_cast<uint8_t *>(component);
+        const float fov = GetFrozenFov(component);
+        *reinterpret_cast<float *>(base + kEffectiveFovOffset) = fov;
+
+        auto *render = *reinterpret_cast<uint8_t **>(base + kRenderDataOffset);
+        if (render && *reinterpret_cast<float *>(render + kRenderFovOffset) != fov)
+        {
+            *reinterpret_cast<float *>(render + kRenderFovOffset) = fov;
+            base[kRenderDirtyOffset] = 1;
+        }
+    }
+
+    /// Build the small machine code stub that sits between the hook and FovResolveDetour. The caller of
+    /// the FOV resolve keeps using rcx afterwards without reloading it (whole-program optimization). The
+    /// original also leaves r8-r11 and xmm5 untouched, so the C++ detour must not clobber any of them.
+    /// \return Executable stub, or nullptr if the memory could not be allocated or protected.
+    void *CreateResolveThunk()
+    {
+        uint8_t code[] = {
+            0x51,                                     // push rcx
+            0x41, 0x50,                               // push r8
+            0x41, 0x51,                               // push r9
+            0x41, 0x52,                               // push r10
+            0x41, 0x53,                               // push r11
+            0x48, 0x83, 0xEC, 0x30,                   // sub rsp, 0x30
+            0xF3, 0x0F, 0x7F, 0x6C, 0x24, 0x20,       // movdqu [rsp+0x20], xmm5
+            0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,       // mov rax, FovResolveDetour
+            0xFF, 0xD0,                               // call rax
+            0xF3, 0x0F, 0x6F, 0x6C, 0x24, 0x20,       // movdqu xmm5, [rsp+0x20]
+            0x48, 0x83, 0xC4, 0x30,                   // add rsp, 0x30
+            0x41, 0x5B,                               // pop r11
+            0x41, 0x5A,                               // pop r10
+            0x41, 0x59,                               // pop r9
+            0x41, 0x58,                               // pop r8
+            0x59,                                     // pop rcx
+            0xC3};                                    // ret
+
+        const auto target = reinterpret_cast<uintptr_t>(&FovResolveDetour);
+        std::memcpy(code + 21, &target, sizeof(target));
+
+        void *mem = VirtualAlloc(nullptr, sizeof(code), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!mem)
+            return nullptr;
+
+        std::memcpy(mem, code, sizeof(code));
+        DWORD oldProtect = 0;
+        if (!VirtualProtect(mem, sizeof(code), PAGE_EXECUTE_READ, &oldProtect))
+        {
+            VirtualFree(mem, 0, MEM_RELEASE);
+            return nullptr;
+        }
+
+        FlushInstructionCache(GetCurrentProcess(), mem, sizeof(code));
+        return mem;
+    }
+
+    /// Append a line to FovControl.log next to the DLL. The hook status
+    /// goes there because RED4ext drops it at its default "critical" level.
+    /// \param msg Message text, written with a timestamp.
+    void WriteLogFile(const char *msg)
+    {
+        static wchar_t path[MAX_PATH] = {};
+        if (!path[0])
+        {
+            HMODULE self = nullptr;
+            if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                    reinterpret_cast<LPCWSTR>(&WriteLogFile), &self))
+                return;
+
+            const DWORD len = GetModuleFileNameW(self, path, MAX_PATH);
+            wchar_t *slash = len ? std::wcsrchr(path, L'\\') : nullptr;
+            if (!slash || static_cast<size_t>(slash - path) + 15 >= MAX_PATH)
+            {
+                path[0] = 0;
+                return;
+            }
+            wcscpy_s(slash + 1, MAX_PATH - static_cast<size_t>(slash + 1 - path), L"FovControl.log");
+        }
+
+        FILE *f = nullptr;
+        if (_wfopen_s(&f, path, L"a") != 0 || !f)
+            return;
+
+        SYSTEMTIME t;
+        GetLocalTime(&t);
+        std::fprintf(f, "[%04u-%02u-%02u %02u:%02u:%02u] %s\n", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, msg);
+        std::fclose(f);
+    }
+
+    /// Format a message and append it to FovControl.log. Errors also go to the RED4ext logger.
+    /// \param error Whether the message reports a failure.
+    /// \param format printf-style format string, followed by its arguments.
+    void Log(bool error, const char *format, ...)
+    {
+        char msg[256];
+        va_list args;
+        va_start(args, format);
+        std::vsnprintf(msg, sizeof(msg), format, args);
+        va_end(args);
+
+        WriteLogFile(msg);
+        if (error && g_sdk && g_sdk->logger)
+            g_sdk->logger->Error(g_handle, msg);
+    }
+
+    /// Everything needed to locate and attach one hook, plus the names used in its log line.
+    struct HookSpec
+    {
+        const char *name;
+        const char *feature;
+        const char *pattern;
+        void *detour;
+        void **original;
+    };
+
+    /// Locate the hook target by its pattern and attach the detour. The outcome is logged either way.
+    /// \param hook Hook to install. The pattern must match exactly once.
+    /// \return true if the hook is attached, false otherwise.
+    bool AttachHook(const HookSpec &hook)
+    {
+        size_t count = 0;
+        uint8_t *target = FindPattern(hook.pattern, count);
+        if (!target || count != 1)
+        {
+            Log(true, "%s pattern matched %zu times, %s disabled", hook.name, count, hook.feature);
             return false;
         }
 
-        std::memcpy(g_patch, bytes, 3);
-        FlushInstructionCache(GetCurrentProcess(), g_patch, 3);
+        if (!hook.detour)
+        {
+            Log(true, "%s detour could not be created, %s disabled", hook.name, hook.feature);
+            return false;
+        }
 
-        DWORD tmp;
-        VirtualProtect(g_patch, 3, oldProtect, &tmp);
+        if (!g_sdk || !g_sdk->hooking || !g_sdk->hooking->Attach(g_handle, target, hook.detour, hook.original))
+        {
+            Log(true, "%s hook could not be attached, %s disabled", hook.name, hook.feature);
+            return false;
+        }
+
+        const auto base = reinterpret_cast<uint8_t *>(GetModuleHandleW(nullptr));
+        Log(false, "%s hooked at exe+0x%llx", hook.name, static_cast<unsigned long long>(target - base));
         return true;
     }
 
-    /// Apply lock state at the patch location.
-    /// \param enable true to lock, false to unlock.
-    /// \return true on success.
-    bool ApplyPatch(bool enable)
+    /// Hook the FOV resolve and the FOV setter. Each hook is independent, so a failure only
+    /// disables the affected feature.
+    void InstallHook()
     {
-        return Write3(enable ? kOn : kOff);
+        g_hooked = AttachHook({"FOV resolve",
+                               "FOV lock",
+                               kFovResolvePattern,
+                               CreateResolveThunk(),
+                               reinterpret_cast<void **>(&g_fovResolveOriginal)});
+
+        g_setFovHooked = AttachHook({"FOV setter",
+                                     "SetFOV range clamp",
+                                     kSetFovPattern,
+                                     reinterpret_cast<void *>(&SetFovDetour),
+                                     reinterpret_cast<void **>(&g_setFovOriginal)});
     }
 
-    /// Return whether patching operations are currently allowed.
-    /// \return true if Lock/Unlock/Toggle may modify memory.
+    /// Return whether Lock/Unlock/Toggle may change the lock state.
     bool IsPatchingAllowed()
     {
-        return g_patchEnabled && EnsureTarget();
+        return g_patchEnabled && g_hooked;
     }
 
-    /// Prevent any future Lock/Unlock/Toggle from patching memory.
-    /// \return true if patching is now prevented.
+    /// Prevent any future Lock/Unlock/Toggle from changing the lock state.
     bool PreventPatching()
     {
         g_patchEnabled = false;
         return true;
     }
 
-    /// Allow Lock/Unlock/Toggle to patch memory again.
-    /// \return true if patching is now allowed.
+    /// Allow Lock/Unlock/Toggle to change the lock state again.
     bool ReleasePatching()
     {
         g_patchEnabled = true;
         return true;
     }
 
-    /// Check whether the current patch bytes correspond to the locked state.
-    /// \return true if locked, false if unlocked or unresolved.
+    /// Return whether any mod currently holds the lock.
     bool IsLocked()
     {
-        if (!EnsureTarget())
-            return false;
-
-        return std::memcmp(g_patch, kOn, sizeof(kOn)) == 0;
+        return g_hooked && g_locked;
     }
 
-    /// Set lock state to the requested value (idempotent).
-    /// \param enable true to lock, false to unlock.
-    /// \return true if the resulting state matches the request and target is valid.
-    bool SetLocked(bool enable)
+    /// Add or remove one owner of the lock. The lock is active while at least one owner remains.
+    /// \return true if the owner's state matches the request afterwards.
+    bool SetLocked(bool enable, const std::string &id)
     {
-        if (!EnsureTarget())
+        if (!g_hooked)
             return false;
 
-        const bool locked = IsLocked();
-        if (enable == locked)
+        OwnerGuard guard;
+        if (HasOwner(id) == enable)
             return true;
 
-        return ApplyPatch(enable);
-    }
-
-    /// Lock FOV.
-    /// \return true if locked after call.
-    bool Lock()
-    {
-        return SetLocked(true);
-    }
-
-    /// Unlock FOV.
-    /// \return true if unlocked after call.
-    bool Unlock()
-    {
-        return SetLocked(false);
-    }
-
-    /// Toggle FOV lock state.
-    /// \return true if toggle succeeded.
-    bool Toggle()
-    {
-        if (!EnsureTarget())
+        if (!g_patchEnabled)
             return false;
 
-        return ApplyPatch(!IsLocked());
+        const bool wasLocked = !g_owners.empty();
+        if (enable)
+        {
+            g_owners.push_back(id);
+        }
+        else
+        {
+            for (auto it = g_owners.begin(); it != g_owners.end(); ++it)
+            {
+                if (*it == id)
+                {
+                    g_owners.erase(it);
+                    break;
+                }
+            }
+        }
+
+        const bool isLocked = !g_owners.empty();
+        if (wasLocked != isLocked)
+        {
+            ClearFrozenFov();
+            g_locked = isLocked;
+        }
+
+        return true;
+    }
+
+    /// Add an owner to the lock.
+    /// \param id Normalized owner ID.
+    /// \return true if the owner holds the lock afterwards.
+    bool Lock(const std::string &id)
+    {
+        return SetLocked(true, id);
+    }
+
+    /// Remove an owner from the lock. The lock stays active while other owners remain.
+    /// \param id Normalized owner ID.
+    /// \return true if the owner no longer holds the lock afterwards.
+    bool Unlock(const std::string &id)
+    {
+        return SetLocked(false, id);
+    }
+
+    /// Add the owner if it does not hold the lock yet, remove it otherwise.
+    /// \param id Normalized owner ID.
+    /// \return true if the change was applied.
+    bool Toggle(const std::string &id)
+    {
+        if (!g_hooked)
+            return false;
+
+        bool owned;
+        {
+            OwnerGuard guard;
+            owned = HasOwner(id);
+        }
+        return SetLocked(!owned, id);
+    }
+
+    /// Check whether ForceFOV may apply for an owner. It may when
+    /// nobody holds the lock, or when the owner is the only one.
+    /// \param id Normalized owner ID of the caller.
+    /// \return true if ForceFOV may apply.
+    bool MayForce(const std::string &id)
+    {
+        OwnerGuard guard;
+        return g_owners.empty() || (g_owners.size() == 1 && g_owners.front() == id);
+    }
+
+    constexpr size_t kSetFovVtableOffset = 0x2C0; // entBaseCameraComponent virtual FOV setter, also used by script SetFOV
+
+    /// Apply a FOV immediately, also while locked and inside scenes. While locked, the frozen value
+    /// of a player camera is replaced, so the lock stays active at the new FOV. The value is also
+    /// passed to the engine's setter, so it remains in effect after unlocking outside of scenes. It
+    /// is rejected while another mod holds the lock, or while several mods hold it at the same time.
+    /// \return false if rejected, if the hook is inactive,
+    ///         if cam is not a camera component or if fov is out of range.
+    bool ForceFov(IScriptable *cam, float fov, const std::string &id)
+    {
+        if (!g_hooked || !cam || !(fov >= kMinFov && fov <= kMaxFov) || !MayForce(id))
+            return false;
+
+        auto *camClass = CRTTISystem::Get()->GetClass("entBaseCameraComponent");
+        if (!camClass || !cam->GetType()->IsA(camClass))
+            return false;
+
+        using SetFov_t = void (*)(void *, float);
+        auto *vtable = *reinterpret_cast<uint8_t **>(cam);
+        auto setFov = *reinterpret_cast<SetFov_t *>(vtable + kSetFovVtableOffset);
+        setFov(cam, fov);
+
+        if (!g_locked || !IsPlayerCamera(cam))
+            return true;
+
+        while (g_frozenLock.test_and_set(std::memory_order_acquire))
+            YieldProcessor();
+
+        bool stored = false;
+        for (size_t i = 0; i < g_frozenCount; ++i)
+        {
+            if (g_frozen[i].component == cam)
+            {
+                g_frozen[i].fov = fov;
+                stored = true;
+                break;
+            }
+        }
+
+        if (!stored && g_frozenCount < kMaxFrozen)
+        {
+            g_frozen[g_frozenCount++] = {cam, fov};
+            stored = true;
+        }
+
+        g_frozenLock.clear(std::memory_order_release);
+        return stored;
     }
 
     /// Convert between internal and display FOV using piecewise linear interpolation.
     /// \param x Input FOV value.
-    /// \param inverse false: internal -> display, true: display -> internal.
+    /// \param inverse Converts display to internal if true, internal to display otherwise.
     /// \return Converted FOV value.
     float ConvertFormat(float x, bool inverse)
     {
@@ -333,7 +736,7 @@ namespace
                 return getY(fovTable[i]);
         }
 
-        // Clamp: if outside table range, snap to edge
+        // Outside the table range, snap to the nearest edge
         const float xMin = getX(fovTable[0]);
         const float xMax = getX(fovTable[n - 1]);
 
@@ -360,13 +763,13 @@ namespace
             }
         }
 
-        // Fallback (should not be reached due to clamping + monotonic table)
+        // Not reached for a monotonic table because of the clamping above
         return getY(fovTable[n - 1]);
     }
 
     /// Generic REDscript wrapper for static Bool() functions without parameters.
     /// \param ctx Script context (unused).
-    /// \param frame Current call frame; advances code by one.
+    /// \param frame Current call frame, advanced by one instruction.
     /// \param out Destination for the bool result.
     /// \param a4 Unused ABI parameter.
     template <bool (*Fn)()>
@@ -377,12 +780,55 @@ namespace
             *out = Fn();
     }
 
-    /// REDscript wrapper for:
-    ///   Float ConvertFormat(Float value, Bool inverse)
-    /// \param ctx Script context (unused).
-    /// \param frame Reads [value, inverse], advances code.
-    /// \param out Destination for converted value.
-    /// \param a4 Unused ABI parameter.
+    /// REDscript wrapper for `Bool ForceFOV(ref<IScriptable> cam, Float fov, opt id: String)`.
+    void RS_ForceFov(IScriptable *, CStackFrame *frame, bool *out, int64_t)
+    {
+        Handle<IScriptable> cam;
+        float fov = 0.0f;
+        CString id;
+        GetParameter(frame, &cam);
+        GetParameter(frame, &fov);
+        GetParameter(frame, &id);
+        frame->code++;
+
+        const bool ok = ForceFov(cam.GetPtr(), fov, NormalizeId(id));
+        if (out)
+            *out = ok;
+    }
+
+    /// REDscript wrapper for lock functions that take an optional owner ID.
+    template <bool (*Fn)(const std::string &)>
+    void RS_BoolOwner(IScriptable *, CStackFrame *frame, bool *out, int64_t)
+    {
+        CString id;
+        GetParameter(frame, &id);
+        frame->code++;
+
+        const bool ok = Fn(NormalizeId(id));
+        if (out)
+            *out = ok;
+    }
+
+    /// REDscript wrapper for `array<String> GetLockOwners()`.
+    void RS_GetLockOwners(IScriptable *, CStackFrame *frame, DynArray<CString> *out, int64_t)
+    {
+        frame->code++;
+        if (!out)
+            return;
+
+        std::vector<std::string> owners;
+        {
+            OwnerGuard guard;
+            owners = g_owners;
+        }
+
+        for (const auto &owner : owners)
+            out->PushBack(CString(owner.c_str()));
+    }
+
+    /// REDscript wrapper for `Float ConvertFormat(Float value, Bool inverse)`.
+    /// \param frame Reads value and inverse, then advances by one instruction.
+    /// \param out Destination for the converted value.
     void RS_ConvertFormat(IScriptable *, CStackFrame *frame, float *out, int64_t)
     {
         float value = 0.0f;
@@ -396,17 +842,12 @@ namespace
             *out = ConvertFormat(value, inverse);
     }
 
-    /// REDscript wrapper for:
-    ///   String GetFileVersion()
-    /// \param ctx Script context (unused).
-    /// \param frame Advances the call frame by one instruction.
-    /// \param out Destination for the returned version string.
-    /// \param a4 Unused ABI parameter.
+    /// REDscript wrapper for `String Version()`.
     void RS_Version(IScriptable*, CStackFrame* frame, CString* out, int64_t)
     {
         frame->code++;
         if (out)
-            *out = CString(kVersionStr);
+            *out = CString(FOVCONTROL_VERSION_STR);
     }
 
     /// Register FovControl RTTI type.
@@ -435,9 +876,29 @@ namespace
         addBoolNoArgs("ReleasePatching", &RS_BoolNoArgs<ReleasePatching>);
 
         addBoolNoArgs("IsLocked", &RS_BoolNoArgs<IsLocked>);
-        addBoolNoArgs("Lock", &RS_BoolNoArgs<Lock>);
-        addBoolNoArgs("Unlock", &RS_BoolNoArgs<Unlock>);
-        addBoolNoArgs("ToggleLock", &RS_BoolNoArgs<Toggle>);
+
+        auto addBoolOwner = [&](const char *name, auto func)
+        {
+            auto *fn = CClassStaticFunction::Create(&s_type, name, name, func, flags);
+            fn->AddParam("String", "id", false, true);
+            fn->SetReturnType("Bool");
+            s_type.RegisterFunction(fn);
+        };
+
+        addBoolOwner("Lock", &RS_BoolOwner<Lock>);
+        addBoolOwner("Unlock", &RS_BoolOwner<Unlock>);
+        addBoolOwner("ToggleLock", &RS_BoolOwner<Toggle>);
+
+        auto *lo = CClassStaticFunction::Create(&s_type, "GetLockOwners", "GetLockOwners", &RS_GetLockOwners, flags);
+        lo->SetReturnType("array:String");
+        s_type.RegisterFunction(lo);
+
+        auto *ff = CClassStaticFunction::Create(&s_type, "ForceFOV", "ForceFOV", &RS_ForceFov, flags);
+        ff->AddParam("handle:IScriptable", "cam");
+        ff->AddParam("Float", "fov");
+        ff->AddParam("String", "id", false, true);
+        ff->SetReturnType("Bool");
+        s_type.RegisterFunction(ff);
 
         auto *cf = CClassStaticFunction::Create(&s_type, "ConvertFormat", "ConvertFormat", &RS_ConvertFormat, flags);
         cf->AddParam("Float", "value");
@@ -451,13 +912,14 @@ namespace
     }
 }
 
-/// RED4ext plugin entry: register types and natives on load.
+/// Entry point called by RED4ext. Installs the hooks and registers the type and natives on load.
 RED4EXT_C_EXPORT bool RED4EXT_CALL Main(RED4ext::v1::PluginHandle handle, RED4ext::v1::EMainReason reason, const RED4ext::v1::Sdk *sdk)
 {
     if (reason == RED4ext::v1::EMainReason::Load)
     {
         g_sdk = sdk;
         g_handle = handle;
+        InstallHook();
         auto *rtti = RED4ext::CRTTISystem::Get();
         rtti->AddRegisterCallback(RegisterTypes);
         rtti->AddPostRegisterCallback(PostRegisterTypes);
@@ -470,7 +932,7 @@ RED4EXT_C_EXPORT void RED4EXT_CALL Query(RED4ext::v1::PluginInfo *info)
 {
     info->name = L"FovControl";
     info->author = L"koryboc";
-    info->version = RED4EXT_V1_SEMVER(2, 50, 0);
+    info->version = RED4EXT_V1_SEMVER(FOVCONTROL_VERSION_MAJOR, FOVCONTROL_VERSION_MINOR, FOVCONTROL_VERSION_PATCH);
     info->runtime = RED4EXT_V1_RUNTIME_VERSION_LATEST;
     info->sdk = RED4EXT_V1_SDK_VERSION_CURRENT;
 }

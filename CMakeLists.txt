@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(FovControl VERSION 2.31.0 LANGUAGES CXX)
+project(FovControl VERSION 2.50.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS OFF)
@@ -12,9 +12,35 @@ add_library(FovControl SHARED src/red4ext/main.cpp)
 
 if(WIN32)
   target_sources(FovControl PRIVATE ${CMAKE_SOURCE_DIR}/src/red4ext/version.rc)
+
+  # Only version.rc gets the build time. As a target-wide define it would change every minute
+  # and force main.cpp to recompile on every build.
+  string(TIMESTAMP FOVCONTROL_BUILD_YEAR "%Y")
+  string(TIMESTAMP FOVCONTROL_BUILD_STAMP "%Y%m%d%H%M")
+  set_source_files_properties(${CMAKE_SOURCE_DIR}/src/red4ext/version.rc PROPERTIES COMPILE_DEFINITIONS
+    "FOVCONTROL_BUILD_YEAR_STR=\"${FOVCONTROL_BUILD_YEAR}\";FOVCONTROL_BUILD_STAMP_STR=\"${FOVCONTROL_BUILD_STAMP}\"")
 endif()
 
 target_link_libraries(FovControl PRIVATE RED4ext.SDK)
+
+# build.sh fills this with symlinks for SDK includes whose case does not match the files on disk.
+set(SDK_CASE_FIX_DIR ${CMAKE_BINARY_DIR}/sdk-case-fix)
+if(EXISTS ${SDK_CASE_FIX_DIR})
+  get_target_property(SDK_TYPE RED4ext.SDK TYPE)
+  if(SDK_TYPE STREQUAL "INTERFACE_LIBRARY")
+    target_include_directories(RED4ext.SDK INTERFACE ${SDK_CASE_FIX_DIR})
+  else()
+    target_include_directories(RED4ext.SDK PUBLIC ${SDK_CASE_FIX_DIR})
+  endif()
+endif()
+
+# The version above is the only place to change it. main.cpp and version.rc read these.
+target_compile_definitions(FovControl PRIVATE
+  FOVCONTROL_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+  FOVCONTROL_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+  FOVCONTROL_VERSION_PATCH=${PROJECT_VERSION_PATCH}
+  FOVCONTROL_VERSION_STR="${PROJECT_VERSION}"
+)
 
 if(EXISTS ${CMAKE_SOURCE_DIR}/vendor/RedLib/CMakeLists.txt)
   add_subdirectory(vendor/RedLib)
