@@ -31,14 +31,18 @@ fail() { echo -e "${red}[ERROR]${nc} $*" >&2; exit 1; }
 
 # The SDK is written on Windows and includes e.g. <RED4ext/rtti/...> while the directory is RTTI.
 # Instead of patching the submodule, every such include gets a symlink under its wrong spelling in
-# a separate include directory that CMakeLists.txt adds to the SDK. Only runs when the SDK changed.
+# a separate include directory that CMakeLists.txt adds to the SDK. Only runs when the SDK changed
+# or links went missing, e.g. because a cleanup script deleted all symlinks below the game folder.
 build_case_fix() {
-    local commit marker inc real count=0
+    local commit marker inc real links count=0
     local -A by_lower=()
     commit=$(git -C "$sdk_dir" rev-parse HEAD)
     marker="$case_fix_dir/.sdk-commit"
-    if [[ -f $marker && $(< "$marker") == "$commit" ]]; then
-        return 0
+    if [[ -f $marker ]]; then
+        links=$(find "$case_fix_dir" -type l | wc -l)
+        if [[ $(< "$marker") == "$commit $links" ]]; then
+            return 0
+        fi
     fi
 
     info "Scanning SDK ${bold}${commit:0:8}${nc} for case mismatches..."
@@ -60,7 +64,7 @@ build_case_fix() {
     done < <(grep -rhoE '^\s*#\s*include\s*[<"][^>"]+[>"]' "$sdk_dir/include" "$sdk_dir/src" \
         | sed -E 's/.*[<"]([^>"]+)[>"]/\1/' | sort -u)
 
-    echo "$commit" > "$marker"
+    echo "$commit $count" > "$marker"
     ok "Found ${bold}$count${nc} case mismatches."
 }
 
