@@ -10,6 +10,7 @@ public native class FovControl extends IScriptable {
 	public static native func GetLockOwners() -> array<String>
 
 	public static native func ForceFOV(cam: ref<IScriptable>, fov: Float, opt id: String) -> Bool
+	public static native func GetRequestedFOV(cam: ref<IScriptable>) -> Float
 
 	public static native func ConvertFormat(fov: Float, isSettingsFormat: Bool) -> Float
 
@@ -32,6 +33,15 @@ public func ForceFOV(fov: Float, opt id: String) -> Bool = FovControl.ForceFOV(t
 
 @addMethod(CameraComponent)
 public func ForceDisplayFOV(displayFov: Float, opt id: String) -> Bool = FovControl.ForceFOV(this, FovControl.ConvertFormat(displayFov, true), id);
+
+@addMethod(CameraComponent)
+public func GetRequestedFOV() -> Float = FovControl.GetRequestedFOV(this);
+
+@addMethod(CameraComponent)
+public func GetRequestedDisplayFOV() -> Float {
+	let fov = FovControl.GetRequestedFOV(this);
+	return fov < 0.0 ? fov : FovControl.ConvertFormat(fov, false);
+}
 
 @if(ModuleExists("Codeware"))
 @addField(PlayerPuppet)
