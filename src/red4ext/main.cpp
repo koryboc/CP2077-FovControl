@@ -9,6 +9,7 @@
 #include <RED4ext/Api/v1/SemVer.hpp>
 #include <RED4ext/Api/v1/Version.hpp>
 #include <RED4ext/Common.hpp>
+#include <RED4ext/GameEngine.hpp>
 #include <RED4ext/RTTISystem.hpp>
 #include <RED4ext/RTTITypes.hpp>
 #include <RED4ext/Scripting/Functions.hpp>
@@ -60,10 +61,10 @@ namespace
 
     // The engine runs this once per frame for each camera component. It blends SetFOV (+0x2C0),
     // the camera update (+0x2BC), weights and the transition timer into the effective FOV at
-    // +0x410. It then copies that value to the render data at [+0x360]+0x40 and sets the
-    // dirty flag +0x40A. Every FOV source ends up here, and nothing else writes those fields.
-    // rcx holds the camera component. The wildcards cover a RIP-relative constant and a short
-    // jump distance, both of which can move between game builds.
+    // +0x410. It then copies that value to the render data at [+0x360]+0x40 and sets the dirty
+    // flag +0x40A. Every FOV source ends up here, and nothing else writes those fields. rcx
+    // holds the camera component. The wildcards cover a RIP-relative constant and a short jump
+    // distance, both of which can move between game builds.
     constexpr const char *kFovResolvePattern =
         "F3 0F 10 81 B8 02 00 00 "  // movss xmm0, [rcx+0x2B8]   weight of the camera update
         "F3 0F 10 91 C0 02 00 00 "  // movss xmm2, [rcx+0x2C0]   SetFOV input
@@ -98,22 +99,22 @@ namespace
 
     std::atomic<bool> g_locked = false;
 
-    // Frozen FOV per camera component. Captured on the first
-    // resolve after the lock turns on, cleared when it turns off.
-    struct FrozenFov
+    // The one FOV the lock holds for every player camera, FPP and vehicle TPP alike. Captured from
+    // the active camera when the lock turns on, cleared when it turns off. Guarded by g_frozenLock.
+    float g_frozenFov = 0.0f;
+    bool g_hasFrozenFov = false;
+    std::atomic_flag g_frozenLock = ATOMIC_FLAG_INIT;
+
+    // Last FOV the game passed to a setter per player camera while locked. Uses g_frozenLock and is
+    // cleared together with the frozen FOV. ForceFov sets t_forcing so its own setter call is skipped.
+    struct CameraFov
     {
         void *component;
         float fov;
     };
 
-    constexpr size_t kMaxFrozen = 8;
-    FrozenFov g_frozen[kMaxFrozen] = {};
-    size_t g_frozenCount = 0;
-    std::atomic_flag g_frozenLock = ATOMIC_FLAG_INIT;
-
-    // Last FOV the game passed to the setter per player camera while locked. Uses g_frozenLock and
-    // is cleared together with g_frozen. ForceFov sets t_forcing so its own setter call is skipped.
-    FrozenFov g_requested[kMaxFrozen] = {};
+    constexpr size_t kMaxRequested = 8;
+    CameraFov g_requested[kMaxRequested] = {};
     size_t g_requestedCount = 0;
     thread_local bool t_forcing = false;
 
@@ -223,6 +224,31 @@ namespace
     using SetFovSetter_t = void (*)(void *, float);
     SetFovSetter_t g_setFovOriginal = nullptr;
     bool g_setFovHooked = false;
+
+    // The vehicle TPP camera overrides both virtual FOV functions. Its getter computes the FOV on
+    // every read instead of storing it at kEffectiveFovOffset, so the lock holds that camera here.
+    constexpr const char *kTppGetFovPattern =
+        "80 B9 18 03 00 00 00 "     // cmp byte [rcx+0x318], 0   blend mode flag
+        "75 29 "                    // jne ?                     blended path
+        "F3 0F 10 89 AC 02 00 00 "  // movss xmm1, [rcx+0x2AC]   weight
+        "F3 0F 10 05 ? ? ? ? "      // movss xmm0, [rip+?]       constant 1.0
+        "F3 0F 5C C1 "              // subss xmm0, xmm1          1 - weight
+        "F3 0F 59 89 B0 02 00 00 "  // mulss xmm1, [rcx+0x2B0]   weight * preset FOV
+        "F3 0F 59 81 28 01 00 00 "  // mulss xmm0, [rcx+0x128]   (1 - weight) * FOV field
+        "F3 0F 58 C1 "              // addss xmm0, xmm1
+        "C3";                       // ret
+
+    // Its setter is the tail of the base setter without saving the previous values. The
+    // leading int3 padding keeps the pattern from also matching the end of the base setter.
+    constexpr const char *kTppSetFovPattern =
+        "CC "                       // int3                      padding before the function
+        "F3 0F 11 89 C0 02 00 00 "  // movss [rcx+0x2C0], xmm1   SetFOV input
+        "F3 0F 11 89 28 01 00 00 "  // movss [rcx+0x128], xmm1   FOV field
+        "C3";                       // ret
+
+    using TppGetFov_t = float (*)(void *);
+    TppGetFov_t g_tppGetFovOriginal = nullptr;
+    SetFovSetter_t g_tppSetFovOriginal = nullptr;
 
     /// Locate the .text section of the main module.
     /// \param base Start address of .text on success.
@@ -341,82 +367,87 @@ namespace
         return obj && g_baseCameraClass && obj->GetType()->IsA(g_baseCameraClass);
     }
 
-    /// Get the frozen FOV of a camera component. On the first call after the lock
-    /// turns on, the current effective FOV is captured and becomes the frozen value.
-    /// \param component Player camera component.
-    /// \return The frozen internal FOV.
-    float GetFrozenFov(void *component)
+    /// Get the FOV the lock holds. If it has not been captured yet, the value passed in becomes it.
+    /// \param current FOV of the camera that asks, used for the first capture.
+    /// \return The locked internal FOV.
+    float GetFrozenFov(float current)
     {
         while (g_frozenLock.test_and_set(std::memory_order_acquire))
             YieldProcessor();
 
-        float fov = *reinterpret_cast<float *>(static_cast<uint8_t *>(component) + kEffectiveFovOffset);
-        bool found = false;
-        for (size_t i = 0; i < g_frozenCount; ++i)
+        if (!g_hasFrozenFov)
         {
-            if (g_frozen[i].component == component)
-            {
-                fov = g_frozen[i].fov;
-                found = true;
-                break;
-            }
+            g_frozenFov = current;
+            g_hasFrozenFov = true;
         }
 
-        if (!found && g_frozenCount < kMaxFrozen)
-            g_frozen[g_frozenCount++] = {component, fov};
-
+        const float fov = g_frozenFov;
         g_frozenLock.clear(std::memory_order_release);
         return fov;
     }
 
-    /// Forget all frozen and requested FOV values, so the next lock starts fresh.
+    /// Replace the FOV the lock holds.
+    /// \param fov Internal FOV.
+    void SetFrozenFov(float fov)
+    {
+        while (g_frozenLock.test_and_set(std::memory_order_acquire))
+            YieldProcessor();
+        g_frozenFov = fov;
+        g_hasFrozenFov = true;
+        g_frozenLock.clear(std::memory_order_release);
+    }
+
+    /// Read the FOV the lock holds without capturing one.
+    /// \param fov Locked internal FOV on success.
+    /// \return true if a value has been captured.
+    bool PeekFrozenFov(float &fov)
+    {
+        while (g_frozenLock.test_and_set(std::memory_order_acquire))
+            YieldProcessor();
+        const bool has = g_hasFrozenFov;
+        if (has)
+            fov = g_frozenFov;
+        g_frozenLock.clear(std::memory_order_release);
+        return has;
+    }
+
+    /// Forget the frozen and all requested FOV values, so the next lock starts fresh.
     void ClearFrozenFov()
     {
         while (g_frozenLock.test_and_set(std::memory_order_acquire))
             YieldProcessor();
-        g_frozenCount = 0;
+        g_hasFrozenFov = false;
         g_requestedCount = 0;
         g_frozenLock.clear(std::memory_order_release);
     }
 
-    /// Store a FOV for a camera component in one of the per-camera tables, guarded by g_frozenLock.
-    /// \param table g_frozen or g_requested.
-    /// \param count Number of used entries in that table.
-    /// \param component Camera component the value belongs to.
-    /// \param fov Internal FOV to store.
-    /// \return true if stored, false if the table is full.
-    bool StoreFov(FrozenFov *table, size_t &count, void *component, float fov)
+    /// Remember the last FOV that was passed to a setter of a player camera while locked.
+    /// \param component Camera component.
+    /// \param fov Clamped internal FOV.
+    void StoreRequestedFov(void *component, float fov)
     {
         while (g_frozenLock.test_and_set(std::memory_order_acquire))
             YieldProcessor();
 
-        bool stored = false;
-        for (size_t i = 0; i < count; ++i)
-        {
-            if (table[i].component == component)
-            {
-                table[i].fov = fov;
-                stored = true;
-                break;
-            }
-        }
+        size_t i = 0;
+        while (i < g_requestedCount && g_requested[i].component != component)
+            ++i;
 
-        if (!stored && count < kMaxFrozen)
-        {
-            table[count++] = {component, fov};
-            stored = true;
-        }
+        if (i < g_requestedCount)
+            g_requested[i].fov = fov;
+        else if (g_requestedCount < kMaxRequested)
+            g_requested[g_requestedCount++] = {component, fov};
 
         g_frozenLock.clear(std::memory_order_release);
-        return stored;
     }
 
-    /// Detour for the engine's virtual FOV setter that clamps the value to the supported range. The
-    /// engine accepts any value here, even 600, which breaks rendering. NaN ends up at the lower bound.
-    /// While locked, the clamped value of a player camera is kept for GetRequestedFov.
+    /// Shared part of both setter detours. The engine accepts any value, even 600, which breaks
+    /// rendering, so the value is clamped and NaN ends up at the lower bound. While locked, the
+    /// value of a player camera is kept for GetRequestedFov. It still reaches the engine.
     /// \param component Camera component the setter was called on.
     /// \param fov Requested internal FOV.
-    void SetFovDetour(void *component, float fov)
+    /// \return The clamped FOV to pass on.
+    float PrepareSetFov(void *component, float fov)
     {
         if (!(fov >= kMinFov))
             fov = kMinFov;
@@ -424,15 +455,44 @@ namespace
             fov = kMaxFov;
 
         if (!t_forcing && g_locked.load(std::memory_order_relaxed) && component && IsPlayerCamera(component))
-            StoreFov(g_requested, g_requestedCount, component, fov);
+            StoreRequestedFov(component, fov);
 
-        g_setFovOriginal(component, fov);
+        return fov;
+    }
+
+    /// Detour for the base virtual FOV setter of camera components.
+    /// \param component Camera component the setter was called on.
+    /// \param fov Requested internal FOV.
+    void SetFovDetour(void *component, float fov)
+    {
+        g_setFovOriginal(component, PrepareSetFov(component, fov));
+    }
+
+    /// Detour for the virtual FOV setter of the vehicle TPP camera.
+    /// \param component Camera component the setter was called on.
+    /// \param fov Requested internal FOV.
+    void TppSetFovDetour(void *component, float fov)
+    {
+        g_tppSetFovOriginal(component, PrepareSetFov(component, fov));
+    }
+
+    /// Called through a register-preserving thunk in place of the vehicle TPP camera's FOV getter.
+    /// While locked it returns the FOV the lock holds, otherwise the engine's own value.
+    /// \param component Camera component whose FOV is read.
+    /// \return Internal FOV.
+    extern "C" float TppGetFovDetour(void *component)
+    {
+        const float fov = g_tppGetFovOriginal(component);
+        if (!g_locked.load(std::memory_order_relaxed) || !component || !IsPlayerCamera(component))
+            return fov;
+
+        return GetFrozenFov(fov);
     }
 
     /// Get the last FOV the game tried to set on a player camera while the lock blocked it.
     /// \param cam Camera component.
-    /// \return The clamped internal FOV, or -1 if unlocked, if nothing tried to set the FOV since the
-    ///         lock was taken or if cam is not a player camera.
+    /// \return The clamped internal FOV, or -1 if unlocked, if nothing tried to set
+    ///         the FOV since the lock was taken or if cam is not a player camera.
     float GetRequestedFov(IScriptable *cam)
     {
         if (!g_locked || !cam)
@@ -468,7 +528,7 @@ namespace
         }
 
         auto *base = static_cast<uint8_t *>(component);
-        const float fov = GetFrozenFov(component);
+        const float fov = GetFrozenFov(*reinterpret_cast<float *>(base + kEffectiveFovOffset));
         *reinterpret_cast<float *>(base + kEffectiveFovOffset) = fov;
 
         auto *render = *reinterpret_cast<uint8_t **>(base + kRenderDataOffset);
@@ -477,6 +537,28 @@ namespace
             *reinterpret_cast<float *>(render + kRenderFovOffset) = fov;
             base[kRenderDirtyOffset] = 1;
         }
+    }
+
+    /// Copy machine code into a new executable page.
+    /// \param code Code bytes.
+    /// \param size Number of bytes.
+    /// \return Executable copy, or nullptr if the memory could not be allocated or protected.
+    void *MakeExecutable(const uint8_t *code, size_t size)
+    {
+        void *mem = VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!mem)
+            return nullptr;
+
+        std::memcpy(mem, code, size);
+        DWORD oldProtect = 0;
+        if (!VirtualProtect(mem, size, PAGE_EXECUTE_READ, &oldProtect))
+        {
+            VirtualFree(mem, 0, MEM_RELEASE);
+            return nullptr;
+        }
+
+        FlushInstructionCache(GetCurrentProcess(), mem, size);
+        return mem;
     }
 
     /// Build the small machine code stub that sits between the hook and FovResolveDetour. The caller of
@@ -506,21 +588,49 @@ namespace
 
         const auto target = reinterpret_cast<uintptr_t>(&FovResolveDetour);
         std::memcpy(code + 21, &target, sizeof(target));
+        return MakeExecutable(code, sizeof(code));
+    }
 
-        void *mem = VirtualAlloc(nullptr, sizeof(code), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-        if (!mem)
-            return nullptr;
+    /// Build the stub that sits between the hook and TppGetFovDetour. The getter is a small leaf
+    /// function that touches almost no registers, so the stub keeps every volatile register except
+    /// the result in xmm0, in case a caller relies on that.
+    /// \return Executable stub, or nullptr if the memory could not be allocated or protected.
+    void *CreateGetterThunk()
+    {
+        uint8_t code[] = {
+            0x50,                                     // push rax
+            0x51,                                     // push rcx
+            0x52,                                     // push rdx
+            0x41, 0x50,                               // push r8
+            0x41, 0x51,                               // push r9
+            0x41, 0x52,                               // push r10
+            0x41, 0x53,                               // push r11
+            0x48, 0x83, 0xEC, 0x70,                   // sub rsp, 0x70
+            0xF3, 0x0F, 0x7F, 0x4C, 0x24, 0x20,       // movdqu [rsp+0x20], xmm1
+            0xF3, 0x0F, 0x7F, 0x54, 0x24, 0x30,       // movdqu [rsp+0x30], xmm2
+            0xF3, 0x0F, 0x7F, 0x5C, 0x24, 0x40,       // movdqu [rsp+0x40], xmm3
+            0xF3, 0x0F, 0x7F, 0x64, 0x24, 0x50,       // movdqu [rsp+0x50], xmm4
+            0xF3, 0x0F, 0x7F, 0x6C, 0x24, 0x60,       // movdqu [rsp+0x60], xmm5
+            0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,       // mov rax, TppGetFovDetour
+            0xFF, 0xD0,                               // call rax
+            0xF3, 0x0F, 0x6F, 0x4C, 0x24, 0x20,       // movdqu xmm1, [rsp+0x20]
+            0xF3, 0x0F, 0x6F, 0x54, 0x24, 0x30,       // movdqu xmm2, [rsp+0x30]
+            0xF3, 0x0F, 0x6F, 0x5C, 0x24, 0x40,       // movdqu xmm3, [rsp+0x40]
+            0xF3, 0x0F, 0x6F, 0x64, 0x24, 0x50,       // movdqu xmm4, [rsp+0x50]
+            0xF3, 0x0F, 0x6F, 0x6C, 0x24, 0x60,       // movdqu xmm5, [rsp+0x60]
+            0x48, 0x83, 0xC4, 0x70,                   // add rsp, 0x70
+            0x41, 0x5B,                               // pop r11
+            0x41, 0x5A,                               // pop r10
+            0x41, 0x59,                               // pop r9
+            0x41, 0x58,                               // pop r8
+            0x5A,                                     // pop rdx
+            0x59,                                     // pop rcx
+            0x58,                                     // pop rax
+            0xC3};                                    // ret
 
-        std::memcpy(mem, code, sizeof(code));
-        DWORD oldProtect = 0;
-        if (!VirtualProtect(mem, sizeof(code), PAGE_EXECUTE_READ, &oldProtect))
-        {
-            VirtualFree(mem, 0, MEM_RELEASE);
-            return nullptr;
-        }
-
-        FlushInstructionCache(GetCurrentProcess(), mem, sizeof(code));
-        return mem;
+        const auto target = reinterpret_cast<uintptr_t>(&TppGetFovDetour);
+        std::memcpy(code + 47, &target, sizeof(target));
+        return MakeExecutable(code, sizeof(code));
     }
 
     /// Append a line to FovControl.log next to the DLL. The hook status
@@ -580,6 +690,7 @@ namespace
         const char *pattern;
         void *detour;
         void **original;
+        size_t offset = 0; // bytes from the pattern start to the function start
     };
 
     /// Locate the hook target by its pattern and attach the detour. The outcome is logged either way.
@@ -594,6 +705,8 @@ namespace
             Log(true, "%s pattern matched %zu times, %s disabled", hook.name, count, hook.feature);
             return false;
         }
+
+        target += hook.offset;
 
         if (!hook.detour)
         {
@@ -627,6 +740,46 @@ namespace
                                      kSetFovPattern,
                                      reinterpret_cast<void *>(&SetFovDetour),
                                      reinterpret_cast<void **>(&g_setFovOriginal)});
+
+        AttachHook({"TPP FOV getter",
+                    "vehicle TPP lock",
+                    kTppGetFovPattern,
+                    CreateGetterThunk(),
+                    reinterpret_cast<void **>(&g_tppGetFovOriginal)});
+
+        AttachHook({"TPP FOV setter",
+                    "vehicle TPP range clamp",
+                    kTppSetFovPattern,
+                    reinterpret_cast<void *>(&TppSetFovDetour),
+                    reinterpret_cast<void **>(&g_tppSetFovOriginal),
+                    1});
+    }
+
+    /// Ask the game's camera system for the FOV of the camera the player currently looks through.
+    /// \param fov Internal FOV on success.
+    /// \return true if the camera system answered with a value in the supported range.
+    bool GetActiveCameraFov(float &fov)
+    {
+        auto *engine = CGameEngine::Get();
+        if (!engine || !engine->framework || !engine->framework->gameInstance)
+            return false;
+
+        auto *rtti = CRTTISystem::Get();
+        for (const char *name : {"gameICameraSystem", "gameCameraSystem"})
+        {
+            auto *type = rtti->GetClass(name);
+            auto *system = type ? engine->framework->gameInstance->GetSystem(type) : nullptr;
+            auto *func = system ? system->GetType()->GetFunction("GetActiveCameraFOV") : nullptr;
+
+            float value = 0.0f;
+            if (func && ExecuteFunction(system, func, &value) && value >= kMinFov && value <= kMaxFov)
+            {
+                fov = value;
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// Return whether Lock/Unlock/Toggle may change the lock state.
@@ -686,10 +839,25 @@ namespace
             }
         }
 
+        std::string owners;
+        for (const auto &owner : g_owners)
+            owners += (owners.empty() ? "" : ", ") + owner;
+        Log(false, "Lock %s by %s (owners: %s)", enable ? "taken" : "released", id.c_str(),
+            owners.empty() ? "none" : owners.c_str());
+
         const bool isLocked = !g_owners.empty();
         if (wasLocked != isLocked)
         {
             ClearFrozenFov();
+
+            // Without an answer, the first player camera drawn after this captures its own FOV.
+            float active = 0.0f;
+            if (isLocked && GetActiveCameraFov(active))
+            {
+                SetFrozenFov(active);
+                Log(false, "Lock captured active camera FOV %.3f", active);
+            }
+
             g_locked = isLocked;
         }
 
@@ -738,7 +906,8 @@ namespace
         return g_owners.empty() || (g_owners.size() == 1 && g_owners.front() == id);
     }
 
-    constexpr size_t kSetFovVtableOffset = 0x2C0; // entBaseCameraComponent virtual FOV setter, also used by script SetFOV
+    // entBaseCameraComponent virtual FOV setter, also used by script SetFOV
+    constexpr size_t kSetFovVtableOffset = 0x2C0;
 
     /// Call the engine's virtual FOV setter of a camera component, the same path script SetFOV takes.
     /// \param cam Camera component.
@@ -751,12 +920,12 @@ namespace
         setFov(cam, fov);
     }
 
-    /// Apply a FOV immediately, also while locked and inside scenes. While locked, the frozen value
-    /// of a player camera is replaced, so the lock stays active at the new FOV. The value is also
-    /// passed to the engine's setter, so it remains in effect after unlocking outside of scenes. It
-    /// is rejected while another mod holds the lock, or while several mods hold it at the same time.
-    /// \return false if rejected, if the hook is inactive,
-    ///         if cam is not a camera component or if fov is out of range.
+    /// Apply a FOV immediately, also while locked and inside scenes. While locked, the FOV the lock
+    /// holds is replaced for every player camera, so the lock stays active at the new value. It is
+    /// also passed to the camera's own setter, so it remains in effect after unlocking outside of
+    /// scenes. Rejected while another mod holds the lock, or while several mods hold it at once.
+    /// \return false if rejected, if the hook is inactive, if cam
+    ///         is not a camera component or if fov is out of range.
     bool ForceFov(IScriptable *cam, float fov, const std::string &id)
     {
         if (!g_hooked || !(fov >= kMinFov && fov <= kMaxFov) || !IsCameraComponent(cam) || !MayForce(id))
@@ -766,10 +935,10 @@ namespace
         CallSetter(cam, fov);
         t_forcing = false;
 
-        if (!g_locked || !IsPlayerCamera(cam))
-            return true;
+        if (g_locked && IsPlayerCamera(cam))
+            SetFrozenFov(fov);
 
-        return StoreFov(g_frozen, g_frozenCount, cam, fov);
+        return true;
     }
 
     /// Convert between internal and display FOV using piecewise linear interpolation.
@@ -842,8 +1011,22 @@ namespace
         return fov < 0.0f ? fov : ConvertFormat(fov, false);
     }
 
-    /// Get the FOV the lock holds for a player camera. Right after Lock(), no frame has captured it yet,
-    /// so the current effective FOV is returned, which is exactly the value the next frame freezes.
+    /// Read the FOV through the camera's own GetFOV(), the same call scripts make. The vehicle TPP
+    /// camera does not keep its FOV at kEffectiveFovOffset, so reading the field directly returns 0.
+    /// \param cam Camera component.
+    /// \return Internal FOV, or -1 if the function could not be called.
+    float GetScriptFov(IScriptable *cam)
+    {
+        auto *func = cam->GetType()->GetFunction("GetFOV");
+        float fov = -1.0f;
+        if (!func || !ExecuteFunction(cam, func, &fov))
+            return -1.0f;
+
+        return fov;
+    }
+
+    /// Get the FOV the lock holds, which is the same for every player camera. If nothing has captured
+    /// it yet, the camera's current FOV is returned, which is what the next frame would capture.
     /// \param cam Camera component.
     /// \return The locked internal FOV, or -1 if unlocked or if cam is not a player camera.
     float GetLockedFov(IScriptable *cam)
@@ -851,21 +1034,8 @@ namespace
         if (!g_locked || !IsCameraComponent(cam) || !IsPlayerCamera(cam))
             return -1.0f;
 
-        while (g_frozenLock.test_and_set(std::memory_order_acquire))
-            YieldProcessor();
-
-        float fov = *reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(cam) + kEffectiveFovOffset);
-        for (size_t i = 0; i < g_frozenCount; ++i)
-        {
-            if (g_frozen[i].component == cam)
-            {
-                fov = g_frozen[i].fov;
-                break;
-            }
-        }
-
-        g_frozenLock.clear(std::memory_order_release);
-        return fov;
+        float fov = 0.0f;
+        return PeekFrozenFov(fov) ? fov : GetScriptFov(cam);
     }
 
     /// Display variant of GetLockedFov.
@@ -880,7 +1050,7 @@ namespace
         return ToDisplay(GetRequestedFov(cam));
     }
 
-    /// Get the effective FOV of a camera component in display units, as shown in the Graphics settings.
+    /// Get the FOV of a camera component in display units, as shown in the Graphics settings.
     /// \param cam Camera component.
     /// \return The display FOV, or -1 if cam is not a camera component.
     float GetDisplayFov(IScriptable *cam)
@@ -888,7 +1058,7 @@ namespace
         if (!IsCameraComponent(cam))
             return -1.0f;
 
-        return ConvertFormat(*reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(cam) + kEffectiveFovOffset), false);
+        return ToDisplay(GetScriptFov(cam));
     }
 
     /// Set a display FOV through the engine's regular setter, the same as SetFOV() in display units.
@@ -927,8 +1097,8 @@ namespace
             *out = Fn();
     }
 
-    /// REDscript wrapper for `Bool ForceFOV(ref<IScriptable> cam, Float fov, opt id: String)` and its
-    /// display variant.
+    /// REDscript wrapper for `Bool ForceFOV(ref<IScriptable> cam, Float fov, opt id: String)`
+    /// and its display variant.
     template <bool (*Fn)(IScriptable *, float, const std::string &)>
     void RS_ForceFov(IScriptable *, CStackFrame *frame, bool *out, int64_t)
     {
