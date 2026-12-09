@@ -328,6 +328,19 @@ namespace
         return (g_fppCameraClass && type->IsA(g_fppCameraClass)) || (g_tppCameraClass && type->IsA(g_tppCameraClass));
     }
 
+    CClass *g_baseCameraClass = nullptr;
+
+    /// Check whether a script object is a camera component of any kind.
+    /// \param obj Object passed from REDscript, may be null.
+    /// \return true if obj is an entBaseCameraComponent.
+    bool IsCameraComponent(IScriptable *obj)
+    {
+        if (!g_baseCameraClass)
+            g_baseCameraClass = CRTTISystem::Get()->GetClass("entBaseCameraComponent");
+
+        return obj && g_baseCameraClass && obj->GetType()->IsA(g_baseCameraClass);
+    }
+
     /// Get the frozen FOV of a camera component. On the first call after the lock
     /// turns on, the current effective FOV is captured and becomes the frozen value.
     /// \param component Player camera component.
@@ -727,6 +740,17 @@ namespace
 
     constexpr size_t kSetFovVtableOffset = 0x2C0; // entBaseCameraComponent virtual FOV setter, also used by script SetFOV
 
+    /// Call the engine's virtual FOV setter of a camera component, the same path script SetFOV takes.
+    /// \param cam Camera component.
+    /// \param fov Internal FOV.
+    void CallSetter(IScriptable *cam, float fov)
+    {
+        using SetFov_t = void (*)(void *, float);
+        auto *vtable = *reinterpret_cast<uint8_t **>(cam);
+        auto setFov = *reinterpret_cast<SetFov_t *>(vtable + kSetFovVtableOffset);
+        setFov(cam, fov);
+    }
+
     /// Apply a FOV immediately, also while locked and inside scenes. While locked, the frozen value
     /// of a player camera is replaced, so the lock stays active at the new FOV. The value is also
     /// passed to the engine's setter, so it remains in effect after unlocking outside of scenes. It
@@ -735,18 +759,11 @@ namespace
     ///         if cam is not a camera component or if fov is out of range.
     bool ForceFov(IScriptable *cam, float fov, const std::string &id)
     {
-        if (!g_hooked || !cam || !(fov >= kMinFov && fov <= kMaxFov) || !MayForce(id))
+        if (!g_hooked || !(fov >= kMinFov && fov <= kMaxFov) || !IsCameraComponent(cam) || !MayForce(id))
             return false;
 
-        auto *camClass = CRTTISystem::Get()->GetClass("entBaseCameraComponent");
-        if (!camClass || !cam->GetType()->IsA(camClass))
-            return false;
-
-        using SetFov_t = void (*)(void *, float);
-        auto *vtable = *reinterpret_cast<uint8_t **>(cam);
-        auto setFov = *reinterpret_cast<SetFov_t *>(vtable + kSetFovVtableOffset);
         t_forcing = true;
-        setFov(cam, fov);
+        CallSetter(cam, fov);
         t_forcing = false;
 
         if (!g_locked || !IsPlayerCamera(cam))
@@ -817,6 +834,86 @@ namespace
         return getY(fovTable[n - 1]);
     }
 
+    /// Convert an internal FOV to display units and keep -1 as "no value".
+    /// \param fov Internal FOV or -1.
+    /// \return Display FOV or -1.
+    float ToDisplay(float fov)
+    {
+        return fov < 0.0f ? fov : ConvertFormat(fov, false);
+    }
+
+    /// Get the FOV the lock holds for a player camera. Right after Lock(), no frame has captured it yet,
+    /// so the current effective FOV is returned, which is exactly the value the next frame freezes.
+    /// \param cam Camera component.
+    /// \return The locked internal FOV, or -1 if unlocked or if cam is not a player camera.
+    float GetLockedFov(IScriptable *cam)
+    {
+        if (!g_locked || !IsCameraComponent(cam) || !IsPlayerCamera(cam))
+            return -1.0f;
+
+        while (g_frozenLock.test_and_set(std::memory_order_acquire))
+            YieldProcessor();
+
+        float fov = *reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(cam) + kEffectiveFovOffset);
+        for (size_t i = 0; i < g_frozenCount; ++i)
+        {
+            if (g_frozen[i].component == cam)
+            {
+                fov = g_frozen[i].fov;
+                break;
+            }
+        }
+
+        g_frozenLock.clear(std::memory_order_release);
+        return fov;
+    }
+
+    /// Display variant of GetLockedFov.
+    float GetLockedDisplayFov(IScriptable *cam)
+    {
+        return ToDisplay(GetLockedFov(cam));
+    }
+
+    /// Display variant of GetRequestedFov.
+    float GetRequestedDisplayFov(IScriptable *cam)
+    {
+        return ToDisplay(GetRequestedFov(cam));
+    }
+
+    /// Get the effective FOV of a camera component in display units, as shown in the Graphics settings.
+    /// \param cam Camera component.
+    /// \return The display FOV, or -1 if cam is not a camera component.
+    float GetDisplayFov(IScriptable *cam)
+    {
+        if (!IsCameraComponent(cam))
+            return -1.0f;
+
+        return ConvertFormat(*reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(cam) + kEffectiveFovOffset), false);
+    }
+
+    /// Set a display FOV through the engine's regular setter, the same as SetFOV() in display units.
+    /// While locked it is not shown and is reported by GetRequestedFov instead.
+    /// \param cam Camera component.
+    /// \param displayFov FOV as shown in the Graphics settings, clamped to the supported range.
+    /// \return false if cam is not a camera component or displayFov is NaN.
+    bool SetDisplayFov(IScriptable *cam, float displayFov)
+    {
+        if (displayFov != displayFov || !IsCameraComponent(cam))
+            return false;
+
+        CallSetter(cam, ConvertFormat(displayFov, true));
+        return true;
+    }
+
+    /// Display variant of ForceFov. NaN is rejected, other values are clamped to the supported range.
+    bool ForceDisplayFov(IScriptable *cam, float displayFov, const std::string &id)
+    {
+        if (displayFov != displayFov)
+            return false;
+
+        return ForceFov(cam, ConvertFormat(displayFov, true), id);
+    }
+
     /// Generic REDscript wrapper for static Bool() functions without parameters.
     /// \param ctx Script context (unused).
     /// \param frame Current call frame, advanced by one instruction.
@@ -830,7 +927,9 @@ namespace
             *out = Fn();
     }
 
-    /// REDscript wrapper for `Bool ForceFOV(ref<IScriptable> cam, Float fov, opt id: String)`.
+    /// REDscript wrapper for `Bool ForceFOV(ref<IScriptable> cam, Float fov, opt id: String)` and its
+    /// display variant.
+    template <bool (*Fn)(IScriptable *, float, const std::string &)>
     void RS_ForceFov(IScriptable *, CStackFrame *frame, bool *out, int64_t)
     {
         Handle<IScriptable> cam;
@@ -841,19 +940,34 @@ namespace
         GetParameter(frame, &id);
         frame->code++;
 
-        const bool ok = ForceFov(cam.GetPtr(), fov, NormalizeId(id));
+        const bool ok = Fn(cam.GetPtr(), fov, NormalizeId(id));
         if (out)
             *out = ok;
     }
 
-    /// REDscript wrapper for `Float GetRequestedFOV(ref<IScriptable> cam)`.
-    void RS_GetRequestedFov(IScriptable *, CStackFrame *frame, float *out, int64_t)
+    /// REDscript wrapper for `Bool SetDisplayFOV(ref<IScriptable> cam, Float displayFov)`.
+    void RS_SetDisplayFov(IScriptable *, CStackFrame *frame, bool *out, int64_t)
+    {
+        Handle<IScriptable> cam;
+        float fov = 0.0f;
+        GetParameter(frame, &cam);
+        GetParameter(frame, &fov);
+        frame->code++;
+
+        const bool ok = SetDisplayFov(cam.GetPtr(), fov);
+        if (out)
+            *out = ok;
+    }
+
+    /// REDscript wrapper for `Float Name(ref<IScriptable> cam)` getters.
+    template <float (*Fn)(IScriptable *)>
+    void RS_FloatCam(IScriptable *, CStackFrame *frame, float *out, int64_t)
     {
         Handle<IScriptable> cam;
         GetParameter(frame, &cam);
         frame->code++;
 
-        const float fov = GetRequestedFov(cam.GetPtr());
+        const float fov = Fn(cam.GetPtr());
         if (out)
             *out = fov;
     }
@@ -955,17 +1069,38 @@ namespace
         lo->SetReturnType("array:String");
         s_type.RegisterFunction(lo);
 
-        auto *ff = CClassStaticFunction::Create(&s_type, "ForceFOV", "ForceFOV", &RS_ForceFov, flags);
-        ff->AddParam("handle:IScriptable", "cam");
-        ff->AddParam("Float", "fov");
-        ff->AddParam("String", "id", false, true);
-        ff->SetReturnType("Bool");
-        s_type.RegisterFunction(ff);
+        auto addForce = [&](const char *name, const char *param, auto func)
+        {
+            auto *fn = CClassStaticFunction::Create(&s_type, name, name, func, flags);
+            fn->AddParam("handle:IScriptable", "cam");
+            fn->AddParam("Float", param);
+            fn->AddParam("String", "id", false, true);
+            fn->SetReturnType("Bool");
+            s_type.RegisterFunction(fn);
+        };
 
-        auto *rf = CClassStaticFunction::Create(&s_type, "GetRequestedFOV", "GetRequestedFOV", &RS_GetRequestedFov, flags);
-        rf->AddParam("handle:IScriptable", "cam");
-        rf->SetReturnType("Float");
-        s_type.RegisterFunction(rf);
+        addForce("ForceFOV", "fov", &RS_ForceFov<ForceFov>);
+        addForce("ForceDisplayFOV", "displayFov", &RS_ForceFov<ForceDisplayFov>);
+
+        auto *sd = CClassStaticFunction::Create(&s_type, "SetDisplayFOV", "SetDisplayFOV", &RS_SetDisplayFov, flags);
+        sd->AddParam("handle:IScriptable", "cam");
+        sd->AddParam("Float", "displayFov");
+        sd->SetReturnType("Bool");
+        s_type.RegisterFunction(sd);
+
+        auto addFloatCam = [&](const char *name, auto func)
+        {
+            auto *fn = CClassStaticFunction::Create(&s_type, name, name, func, flags);
+            fn->AddParam("handle:IScriptable", "cam");
+            fn->SetReturnType("Float");
+            s_type.RegisterFunction(fn);
+        };
+
+        addFloatCam("GetDisplayFOV", &RS_FloatCam<GetDisplayFov>);
+        addFloatCam("GetLockedFOV", &RS_FloatCam<GetLockedFov>);
+        addFloatCam("GetLockedDisplayFOV", &RS_FloatCam<GetLockedDisplayFov>);
+        addFloatCam("GetRequestedFOV", &RS_FloatCam<GetRequestedFov>);
+        addFloatCam("GetRequestedDisplayFOV", &RS_FloatCam<GetRequestedDisplayFov>);
 
         auto *cf = CClassStaticFunction::Create(&s_type, "ConvertFormat", "ConvertFormat", &RS_ConvertFormat, flags);
         cf->AddParam("Float", "value");

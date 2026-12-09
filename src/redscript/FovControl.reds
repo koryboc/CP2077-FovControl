@@ -9,8 +9,16 @@ public native class FovControl extends IScriptable {
 	public static native func ToggleLock(opt id: String) -> Bool
 	public static native func GetLockOwners() -> array<String>
 
+	public static native func GetDisplayFOV(cam: ref<IScriptable>) -> Float
+	public static native func SetDisplayFOV(cam: ref<IScriptable>, displayFov: Float) -> Bool
+
 	public static native func ForceFOV(cam: ref<IScriptable>, fov: Float, opt id: String) -> Bool
+	public static native func ForceDisplayFOV(cam: ref<IScriptable>, displayFov: Float, opt id: String) -> Bool
+
+	public static native func GetLockedFOV(cam: ref<IScriptable>) -> Float
+	public static native func GetLockedDisplayFOV(cam: ref<IScriptable>) -> Float
 	public static native func GetRequestedFOV(cam: ref<IScriptable>) -> Float
+	public static native func GetRequestedDisplayFOV(cam: ref<IScriptable>) -> Float
 
 	public static native func ConvertFormat(fov: Float, isSettingsFormat: Bool) -> Float
 
@@ -18,30 +26,30 @@ public native class FovControl extends IScriptable {
 }
 
 @addMethod(CameraComponent)
-public func GetDisplayFOV() -> Float = FovControl.ConvertFormat(this.GetFOV(), false);
+public func GetDisplayFOV() -> Float = FovControl.GetDisplayFOV(this);
 
 @addMethod(CameraComponent)
 public func SetDisplayFOV(displayFov: Float) -> Void {
-	let value = FovControl.ConvertFormat(displayFov, true);
-	if value > 0.3 && value < 172.2 {
-		this.SetFOV(value);
-	}
+	FovControl.SetDisplayFOV(this, displayFov);
 }
 
 @addMethod(CameraComponent)
 public func ForceFOV(fov: Float, opt id: String) -> Bool = FovControl.ForceFOV(this, fov, id);
 
 @addMethod(CameraComponent)
-public func ForceDisplayFOV(displayFov: Float, opt id: String) -> Bool = FovControl.ForceFOV(this, FovControl.ConvertFormat(displayFov, true), id);
+public func ForceDisplayFOV(displayFov: Float, opt id: String) -> Bool = FovControl.ForceDisplayFOV(this, displayFov, id);
+
+@addMethod(CameraComponent)
+public func GetLockedFOV() -> Float = FovControl.GetLockedFOV(this);
+
+@addMethod(CameraComponent)
+public func GetLockedDisplayFOV() -> Float = FovControl.GetLockedDisplayFOV(this);
 
 @addMethod(CameraComponent)
 public func GetRequestedFOV() -> Float = FovControl.GetRequestedFOV(this);
 
 @addMethod(CameraComponent)
-public func GetRequestedDisplayFOV() -> Float {
-	let fov = FovControl.GetRequestedFOV(this);
-	return fov < 0.0 ? fov : FovControl.ConvertFormat(fov, false);
-}
+public func GetRequestedDisplayFOV() -> Float = FovControl.GetRequestedDisplayFOV(this);
 
 @if(ModuleExists("Codeware"))
 @addField(PlayerPuppet)

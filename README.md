@@ -52,14 +52,17 @@ FovControl.Unlock("MyMod");
 - If the lock gate is **closed** (see below) or the FOV resolve hook is not installed, Lock/Unlock/Toggle return `false` and change nothing.
 - A plain `SetFOV()` made while locked is not shown, but it still reaches the engine's FOV input. Whether it becomes visible after `Unlock()` depends on what the game does in the meantime (leaving a scene resets it to the game's own FOV first). Use `ForceFOV` for changes that must apply deterministically.
 
-#### Requested FOV
-While the lock holds the FOV, the game keeps trying to change it through the regular setter, for example from scripts or the camera update. `GetRequestedFOV()` tells you the last value it tried to set on a camera since the lock was taken, so you can see what the game wants without letting it through.
+#### Locked and requested FOV
+Two getters show both sides of the lock. `GetLockedFOV()` returns the FOV the lock holds on a camera, which is the value you see. `GetRequestedFOV()` returns the last value that something tried to set through the regular setter since the lock was taken. That can be the game itself, for example the camera update, or another mod that still calls a plain `SetFOV()`. You see what was asked for without letting it through.
 
 ```julia
-    public static native func GetRequestedFOV(cam: ref<IScriptable>) -> Float   // internal FOV, -1 if none
+    public static native func GetLockedFOV(cam: ref<IScriptable>) -> Float             // internal FOV, -1 if none
+    public static native func GetLockedDisplayFOV(cam: ref<IScriptable>) -> Float      // display FOV, -1 if none
+    public static native func GetRequestedFOV(cam: ref<IScriptable>) -> Float          // internal FOV, -1 if none
+    public static native func GetRequestedDisplayFOV(cam: ref<IScriptable>) -> Float   // display FOV, -1 if none
 ```
 
-The value is clamped to the supported range like every `SetFOV()` call. It is `-1` while unlocked, when nothing has tried to set the FOV since the lock was taken, or when `cam` is not a player camera. Your own `ForceFOV()` calls are not counted. Scene overrides may not show up here if they bypass the setter.
+Both return `-1` while unlocked or when `cam` is not a player camera. Directly after `Lock()`, `GetLockedFOV()` returns the current FOV, which is the value the lock captures in the next frame. `GetRequestedFOV()` is also `-1` as long as nothing has tried to set the FOV since the lock was taken. Its value is clamped to the supported range like every `SetFOV()` call, and your own `ForceFOV()` calls are not counted. Scene overrides may not show up there if they bypass the setter.
 
 ### 2) ForceFOV
 The game changes the player's FOV on its own all the time, for example when sitting down at a bar, during transitions or after a settings change. Without this plugin, a mod that wants to control the FOV can only call `SetFOV()` and watch the game overwrite it a moment later, or keep calling `SetFOV()` over and over. Inside scenes the game wins either way.
@@ -75,7 +78,8 @@ With this plugin you lock the FOV once and apply every change of your own with `
 - Values outside the supported range (`0.3375` to `172.18606` internally) are rejected instead of breaking the image.
 
 ```julia
-    public static native func ForceFOV(cam: ref<IScriptable>, fov: Float, opt id: String) -> Bool   // internal FOV
+    public static native func ForceFOV(cam: ref<IScriptable>, fov: Float, opt id: String) -> Bool                 // internal FOV
+    public static native func ForceDisplayFOV(cam: ref<IScriptable>, displayFov: Float, opt id: String) -> Bool   // display FOV
 ```
 ```julia
 @addMethod(CameraComponent)
@@ -135,6 +139,8 @@ The mapping uses a **monotonic piecewise‑linear** curve handcrafted from measu
 
 ```julia
     public static native func ConvertFormat(fov: Float, isSettingsFormat: Bool) -> Float
+    public static native func GetDisplayFOV(cam: ref<IScriptable>) -> Float                 // -1 if cam is not a camera
+    public static native func SetDisplayFOV(cam: ref<IScriptable>, displayFov: Float) -> Bool
 ```
 - `isSettingsFormat = false` → interpret `fov` as **internal**, return **display** (UI) value.
 - `isSettingsFormat = true`  → interpret `fov` as **display** (UI), return **internal** value.
@@ -143,6 +149,8 @@ The mapping uses a **monotonic piecewise‑linear** curve handcrafted from measu
 let displayValue: Float = FovControl.ConvertFormat(68.2379837, false); // internal → display
 let engineValue: Float = FovControl.ConvertFormat(100.0, true);        // display  → internal
 ```
+
+Every FovControl function that takes or returns a FOV also has a display variant (`ForceDisplayFOV`, `GetLockedDisplayFOV`, `GetRequestedDisplayFOV`), so you rarely need `ConvertFormat()` yourself. `GetDisplayFOV()` and `SetDisplayFOV()` work like the game's own `GetFOV()` and `SetFOV()`, only in display units.
 
 ### 5) Lock gate
 Allows or denies any lock state change, making it possible to hard-block Lock/Unlock/Toggle in certain moments.
@@ -167,7 +175,7 @@ Returns the plugin version, e.g. `"2.50.1"`.
 ## REDscript integrations
 
 ### CameraComponent helpers
-Convenience helpers on camera components, mostly in **display units**.
+Every helper calls the `FovControl` native of the same name with the camera itself, so `cam.GetLockedFOV()` is the same as `FovControl.GetLockedFOV(cam)`.
 
 ```julia
 @addMethod(CameraComponent)
@@ -183,6 +191,12 @@ public func ForceFOV(fov: Float, opt id: String) -> Bool
 public func ForceDisplayFOV(displayFov: Float, opt id: String) -> Bool
 
 @addMethod(CameraComponent)
+public func GetLockedFOV() -> Float
+
+@addMethod(CameraComponent)
+public func GetLockedDisplayFOV() -> Float
+
+@addMethod(CameraComponent)
 public func GetRequestedFOV() -> Float
 
 @addMethod(CameraComponent)
@@ -190,9 +204,9 @@ public func GetRequestedDisplayFOV() -> Float
 ```
 
 - `GetDisplayFOV()` returns the **Graphics‑style** FOV for the camera.
-- `SetDisplayFOV()` accepts a **display FOV** and calls `SetFOV()` with the corresponding **internal FOV** (ignored while locked).
+- `SetDisplayFOV()` accepts a **display FOV** and sets the corresponding **internal FOV** through the regular setter, clamped to the supported range. While locked it is not shown.
 - `ForceFOV()` / `ForceDisplayFOV()` apply a FOV immediately, also while locked and inside scenes (see [ForceFOV](#2-forcefov)).
-- `GetRequestedFOV()` / `GetRequestedDisplayFOV()` return the FOV the game last tried to set while locked, or `-1` (see [Requested FOV](#requested-fov)).
+- `GetLockedFOV()` / `GetLockedDisplayFOV()` and `GetRequestedFOV()` / `GetRequestedDisplayFOV()` show both sides of the lock (see [Locked and requested FOV](#locked-and-requested-fov)).
 
 ### PendingSetFOV (deprecated)
 ```julia
