@@ -633,53 +633,24 @@ namespace
         return MakeExecutable(code, sizeof(code));
     }
 
-    /// Append a line to FovControl.log next to the DLL. The hook status
-    /// goes there because RED4ext drops it at its default "critical" level.
-    /// \param msg Message text, written with a timestamp.
-    void WriteLogFile(const char *msg)
-    {
-        static wchar_t path[MAX_PATH] = {};
-        if (!path[0])
-        {
-            HMODULE self = nullptr;
-            if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                    reinterpret_cast<LPCWSTR>(&WriteLogFile), &self))
-                return;
-
-            const DWORD len = GetModuleFileNameW(self, path, MAX_PATH);
-            wchar_t *slash = len ? std::wcsrchr(path, L'\\') : nullptr;
-            if (!slash || static_cast<size_t>(slash - path) + 15 >= MAX_PATH)
-            {
-                path[0] = 0;
-                return;
-            }
-            wcscpy_s(slash + 1, MAX_PATH - static_cast<size_t>(slash + 1 - path), L"FovControl.log");
-        }
-
-        FILE *f = nullptr;
-        if (_wfopen_s(&f, path, L"a") != 0 || !f)
-            return;
-
-        SYSTEMTIME t;
-        GetLocalTime(&t);
-        std::fprintf(f, "[%04u-%02u-%02u %02u:%02u:%02u] %s\n", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, msg);
-        std::fclose(f);
-    }
-
-    /// Format a message and append it to FovControl.log. Errors also go to the RED4ext logger.
+    /// Format a message and pass it to the RED4ext logger, which writes it to the plugin's log file.
     /// \param error Whether the message reports a failure.
     /// \param format printf-style format string, followed by its arguments.
     void Log(bool error, const char *format, ...)
     {
+        if (!g_sdk || !g_sdk->logger)
+            return;
+
         char msg[256];
         va_list args;
         va_start(args, format);
         std::vsnprintf(msg, sizeof(msg), format, args);
         va_end(args);
 
-        WriteLogFile(msg);
-        if (error && g_sdk && g_sdk->logger)
+        if (error)
             g_sdk->logger->Error(g_handle, msg);
+        else
+            g_sdk->logger->Info(g_handle, msg);
     }
 
     /// Everything needed to locate and attach one hook, plus the names used in its log line.

@@ -326,9 +326,9 @@ Both variants set the internal engine FOV to `68.2379837` (display `100`) for th
    ```
    <Cyberpunk 2077>\r6\scripts\FovControl\FovControl.reds
    ```
-3. Launch the game. Check the hook status at:
+3. Launch the game. Check the hook status in the newest log file at:
    ```
-   <Cyberpunk 2077>\red4ext\plugins\FovControl\FovControl.log
+   <Cyberpunk 2077>\red4ext\logs\fovcontrol-*.log
    ```
 
 ---
@@ -399,7 +399,7 @@ print("Unlocked:", FovControl.Unlock())
 
 ## Logging
 
-The hook status is always written to `<CP2077>\red4ext\plugins\FovControl\FovControl.log`.
+The plugin writes to the RED4ext log, one file per game start at `<CP2077>\red4ext\logs\fovcontrol-*.log`. RED4ext's default log level `info` keeps every line below. At level `error` in `<CP2077>\red4ext\config.ini` only the errors remain, and `critical` drops them as well.
 
 - `FOV resolve hooked at exe+0x...` means the lock and `ForceFOV` are available.
 - `FOV resolve pattern matched N times` means a game update or another mod changed the target, so the lock and `ForceFOV` are disabled.
@@ -410,18 +410,16 @@ The hook status is always written to `<CP2077>\red4ext\plugins\FovControl\FovCon
 - `Lock taken by MyMod (owners: MyMod)` and `Lock released by MyMod (owners: none)` are written for every owner change and list who holds the lock afterwards.
 - `Lock captured active camera FOV ...` shows the internal FOV the lock holds after it was turned on.
 
-Errors are additionally sent to the **RED4ext logger** (`<CP2077>\red4ext\logs\fovcontrol-*.log`), which only shows them if the RED4ext log level allows it (the default level `critical` drops them).
-
 ---
 
 ## Troubleshooting
 
 - **No effect / IsLocked() always false / IsPatchingAllowed() false**
-  - Check `FovControl.log` for the `FOV resolve` and `FOV setter` lines.
+  - Check the FovControl log for the `FOV resolve` and `FOV setter` lines.
 - **The lock does not hold inside vehicles**
-  - Check `FovControl.log` for the `TPP FOV getter` line.
+  - Check the FovControl log for the `TPP FOV getter` line.
 - **ForceFOV returns false or Unlock has no visible effect**
-  - Another mod may hold the lock. The `Lock taken by` lines in `FovControl.log` show who.
+  - Another mod may hold the lock. The `Lock taken by` lines in the FovControl log show who.
 - **Lock/Unlock/Toggle return false although the hook is installed**
   - `PreventPatching()` blocks **all** lock state changes until `ReleasePatching()`.
 - **SetFOV() has no visible effect**
