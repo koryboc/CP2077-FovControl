@@ -441,9 +441,9 @@ namespace
         g_frozenLock.clear(std::memory_order_release);
     }
 
-    /// Shared part of both setter detours. The engine accepts any value, even 600, which breaks
-    /// rendering, so the value is clamped and NaN ends up at the lower bound. While locked, the
-    /// value of a player camera is kept for GetRequestedFov. It still reaches the engine.
+    /// Shared part of both setter detours. The engine accepts values it cannot render, so
+    /// the value is clamped and NaN ends up at the lower bound. While locked, the value
+    /// of a player camera is kept for GetRequestedFov. It still reaches the engine.
     /// \param component Camera component the setter was called on.
     /// \param fov Requested internal FOV.
     /// \return The clamped FOV to pass on.

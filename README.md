@@ -174,7 +174,7 @@ FovControl.Init("MyMod"):Camera(component):ForceFOV(value)
 ```
 
 ### 3) SetFOV range clamp
-The game itself accepts any value in `SetFOV()` (e.g. `600`), which breaks rendering. The plugin clamps every call to the range of the conversion table, which is `0.3375` to `172.18606` internally and `0` to `175` in display units. `NaN` becomes the lower bound. This is always active, independent of the lock, and also covers vehicle cameras.
+The game's own `SetFOV()` accepts any value, including values it cannot render, which breaks the image. The plugin clamps every call to the range of the conversion table, which is `0.3375` to `172.18606` internally and `0` to `175` in display units. `NaN` becomes the lower bound. This is always active, independent of the lock, and also covers vehicle cameras.
 
 ### 4) Internal ↔ Display FOV conversion
 Convert between the engine's **internal FOV** and the **display FOV** seen in the Graphics settings.<br>
