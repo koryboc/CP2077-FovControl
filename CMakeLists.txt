@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(FovControl VERSION 2.50.1 LANGUAGES CXX)
+project(FovControl VERSION 2.50.2 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS OFF)
