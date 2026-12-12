@@ -89,6 +89,17 @@ public native class FovControl extends IScriptable {
 	/// \return Display FOV, or -1.
 	public static native func GetRequestedDisplayFOV(cam: ref<IScriptable>) -> Float
 
+	/// Get the FOV the engine would show right now if the lock were released. Unlike GetRequestedFOV()
+	/// this covers every source, also scenes and effects that do not go through the regular setter.
+	/// \param cam Camera component.
+	/// \return Internal FOV, or -1 while unlocked, before the next frame or if cam is not a player camera.
+	public static native func GetSuppressedFOV(cam: ref<IScriptable>) -> Float
+
+	/// Display variant of GetSuppressedFOV().
+	/// \param cam Camera component.
+	/// \return Display FOV, or -1.
+	public static native func GetSuppressedDisplayFOV(cam: ref<IScriptable>) -> Float
+
 	/// Convert between internal and display FOV. Values outside the table are clamped to its ends.
 	/// \param fov Value to convert.
 	/// \param isSettingsFormat true if fov is a display FOV, false if it is an internal FOV.
@@ -243,6 +254,12 @@ public class FovControlCamera extends IScriptable {
 	/// Same as FovControl.GetRequestedDisplayFOV().
 	public func GetRequestedDisplayFOV() -> Float = FovControl.GetRequestedDisplayFOV(this.GetComponent());
 
+	/// Same as FovControl.GetSuppressedFOV().
+	public func GetSuppressedFOV() -> Float = FovControl.GetSuppressedFOV(this.GetComponent());
+
+	/// Same as FovControl.GetSuppressedDisplayFOV().
+	public func GetSuppressedDisplayFOV() -> Float = FovControl.GetSuppressedDisplayFOV(this.GetComponent());
+
 	/// Deprecated, use ForceFOV() or ForceDisplayFOV() instead. Same as CameraComponent.PendingSetFOV()
 	/// with this camera's ID.
 	/// \return false without a camera, otherwise see CameraComponent.PendingSetFOV().
@@ -302,6 +319,14 @@ public func GetRequestedFOV() -> Float = FovControl.GetRequestedFOV(this);
 /// Same as FovControl.GetRequestedDisplayFOV(this).
 @addMethod(CameraComponent)
 public func GetRequestedDisplayFOV() -> Float = FovControl.GetRequestedDisplayFOV(this);
+
+/// Same as FovControl.GetSuppressedFOV(this).
+@addMethod(CameraComponent)
+public func GetSuppressedFOV() -> Float = FovControl.GetSuppressedFOV(this);
+
+/// Same as FovControl.GetSuppressedDisplayFOV(this).
+@addMethod(CameraComponent)
+public func GetSuppressedDisplayFOV() -> Float = FovControl.GetSuppressedDisplayFOV(this);
 
 /// Cached vehicle TPP camera of the player, filled by GetTPPCameraComponent().
 @if(ModuleExists("Codeware"))

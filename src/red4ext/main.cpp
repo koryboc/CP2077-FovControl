@@ -89,6 +89,16 @@ namespace
         "48 8B 91 60 03 00 00";     // mov rdx, [rcx+0x360]      render data
 
     constexpr size_t kEffectiveFovOffset = 0x410;
+
+    // Inputs of the resolve above, read to recompute the engine's FOV while the lock replaces it.
+    // The transition blends from the start FOV to the resolved one over its duration.
+    constexpr size_t kUpdateWeightOffset = 0x2B8;
+    constexpr size_t kBlendWeightOffset = 0x2B4;
+    constexpr size_t kUpdateFovOffset = 0x2BC;
+    constexpr size_t kSetFovOffset = 0x2C0;
+    constexpr size_t kTransitionStartOffset = 0x41C;
+    constexpr size_t kTransitionDurationOffset = 0x420;
+    constexpr size_t kTransitionTimerOffset = 0x424;
     constexpr size_t kRenderDataOffset = 0x360;
     constexpr size_t kRenderFovOffset = 0x40;
     constexpr size_t kRenderDirtyOffset = 0x40A;
@@ -105,18 +115,27 @@ namespace
     bool g_hasFrozenFov = false;
     std::atomic_flag g_frozenLock = ATOMIC_FLAG_INIT;
 
-    // Last FOV the game passed to a setter per player camera while locked. Uses g_frozenLock and is
-    // cleared together with the frozen FOV. ForceFov sets t_forcing so its own setter call is skipped.
+    // One FOV per player camera, used for the requested and the suppressed values while locked.
+    // Both tables use g_frozenLock and are cleared together with the frozen FOV.
     struct CameraFov
     {
         void *component;
         float fov;
     };
 
-    constexpr size_t kMaxRequested = 8;
-    CameraFov g_requested[kMaxRequested] = {};
-    size_t g_requestedCount = 0;
+    struct CameraFovTable
+    {
+        static constexpr size_t kMax = 8;
+        CameraFov entries[kMax] = {};
+        size_t count = 0;
+    };
+
+    // Last FOV the game passed to a setter. ForceFov sets t_forcing so its own setter call is skipped.
+    CameraFovTable g_requested;
     thread_local bool t_forcing = false;
+
+    // FOV the engine would show without the lock, recomputed from the resolve inputs every frame.
+    CameraFovTable g_suppressed;
 
     // When false, Lock/Unlock/Toggle refuse to change the lock state.
     bool g_patchEnabled = true;
@@ -417,28 +436,56 @@ namespace
         while (g_frozenLock.test_and_set(std::memory_order_acquire))
             YieldProcessor();
         g_hasFrozenFov = false;
-        g_requestedCount = 0;
+        g_requested.count = 0;
+        g_suppressed.count = 0;
         g_frozenLock.clear(std::memory_order_release);
     }
 
-    /// Remember the last FOV that was passed to a setter of a player camera while locked.
+    /// Remember a FOV for a player camera while locked.
+    /// \param table Table to store it in.
     /// \param component Camera component.
-    /// \param fov Clamped internal FOV.
-    void StoreRequestedFov(void *component, float fov)
+    /// \param fov Internal FOV.
+    void StoreCameraFov(CameraFovTable &table, void *component, float fov)
     {
         while (g_frozenLock.test_and_set(std::memory_order_acquire))
             YieldProcessor();
 
         size_t i = 0;
-        while (i < g_requestedCount && g_requested[i].component != component)
+        while (i < table.count && table.entries[i].component != component)
             ++i;
 
-        if (i < g_requestedCount)
-            g_requested[i].fov = fov;
-        else if (g_requestedCount < kMaxRequested)
-            g_requested[g_requestedCount++] = {component, fov};
+        if (i < table.count)
+            table.entries[i].fov = fov;
+        else if (table.count < CameraFovTable::kMax)
+            table.entries[table.count++] = {component, fov};
 
         g_frozenLock.clear(std::memory_order_release);
+    }
+
+    /// Look up the FOV a table holds for a camera.
+    /// \param table Table to search.
+    /// \param cam Camera component.
+    /// \return Internal FOV, or -1 if unlocked or nothing was stored for cam.
+    float FindCameraFov(const CameraFovTable &table, const void *cam)
+    {
+        if (!g_locked || !cam)
+            return -1.0f;
+
+        while (g_frozenLock.test_and_set(std::memory_order_acquire))
+            YieldProcessor();
+
+        float fov = -1.0f;
+        for (size_t i = 0; i < table.count; ++i)
+        {
+            if (table.entries[i].component == cam)
+            {
+                fov = table.entries[i].fov;
+                break;
+            }
+        }
+
+        g_frozenLock.clear(std::memory_order_release);
+        return fov;
     }
 
     /// Shared part of both setter detours. The engine accepts values it cannot render, so
@@ -455,7 +502,7 @@ namespace
             fov = kMaxFov;
 
         if (!t_forcing && g_locked.load(std::memory_order_relaxed) && component && IsPlayerCamera(component))
-            StoreRequestedFov(component, fov);
+            StoreCameraFov(g_requested, component, fov);
 
         return fov;
     }
@@ -486,6 +533,7 @@ namespace
         if (!g_locked.load(std::memory_order_relaxed) || !component || !IsPlayerCamera(component))
             return fov;
 
+        StoreCameraFov(g_suppressed, component, fov);
         return GetFrozenFov(fov);
     }
 
@@ -495,29 +543,48 @@ namespace
     ///         the FOV since the lock was taken or if cam is not a player camera.
     float GetRequestedFov(IScriptable *cam)
     {
-        if (!g_locked || !cam)
-            return -1.0f;
-
-        while (g_frozenLock.test_and_set(std::memory_order_acquire))
-            YieldProcessor();
-
-        float fov = -1.0f;
-        for (size_t i = 0; i < g_requestedCount; ++i)
-        {
-            if (g_requested[i].component == cam)
-            {
-                fov = g_requested[i].fov;
-                break;
-            }
-        }
-
-        g_frozenLock.clear(std::memory_order_release);
-        return fov;
+        return FindCameraFov(g_requested, cam);
     }
 
-    /// Called through the register-preserving thunk in place of the engine's
-    /// FOV resolve. While locked, the engine's value is never computed or
-    /// stored. The frozen value is written the same way the original tail does.
+    /// Get the FOV the engine would show on a player camera right now if it were not locked. Unlike
+    /// GetRequestedFov this covers every input of the resolve, not only setter calls.
+    /// \param cam Camera component.
+    /// \return Internal FOV, or -1 if unlocked, if cam is not a player camera or
+    ///         if no frame has been drawn with that camera since the lock was taken.
+    float GetSuppressedFov(IScriptable *cam)
+    {
+        return FindCameraFov(g_suppressed, cam);
+    }
+
+    /// Recompute what the engine's FOV resolve would produce, with reads only.
+    /// \param base Camera component.
+    /// \return Internal FOV.
+    float ComputeResolvedFov(const uint8_t *base)
+    {
+        const auto read = [base](size_t offset)
+        {
+            return *reinterpret_cast<const float *>(base + offset);
+        };
+
+        const float setFov = read(kSetFovOffset);
+        const float updateWeight = read(kUpdateWeightOffset);
+        const float blendWeight = read(kBlendWeightOffset);
+        const float blend = ((1.0f - updateWeight) * setFov + updateWeight * read(kUpdateFovOffset)) * blendWeight +
+                            (1.0f - blendWeight) * setFov;
+
+        const float timer = read(kTransitionTimerOffset);
+        const float duration = read(kTransitionDurationOffset);
+        if (!(timer > 0.0f) || !(duration > 0.0f))
+            return blend;
+
+        const float t = (duration - timer) / duration;
+        const float k = (2.0f - t) * t;
+        return (1.0f - k) * read(kTransitionStartOffset) + k * blend;
+    }
+
+    /// Called through the register-preserving thunk in place of the engine's FOV resolve. While
+    /// locked, the engine's value is only recomputed for GetSuppressedFov and never stored in the
+    /// camera. The frozen value is written the same way the original tail does.
     /// \param component Camera component whose FOV is resolved this frame.
     extern "C" void FovResolveDetour(void *component)
     {
@@ -528,6 +595,7 @@ namespace
         }
 
         auto *base = static_cast<uint8_t *>(component);
+        StoreCameraFov(g_suppressed, component, ComputeResolvedFov(base));
         const float fov = GetFrozenFov(*reinterpret_cast<float *>(base + kEffectiveFovOffset));
         *reinterpret_cast<float *>(base + kEffectiveFovOffset) = fov;
 
@@ -1021,6 +1089,12 @@ namespace
         return ToDisplay(GetRequestedFov(cam));
     }
 
+    /// Display variant of GetSuppressedFov.
+    float GetSuppressedDisplayFov(IScriptable *cam)
+    {
+        return ToDisplay(GetSuppressedFov(cam));
+    }
+
     /// Get the FOV of a camera component in display units, as shown in the Graphics settings.
     /// \param cam Camera component.
     /// \return The display FOV, or -1 if cam is not a camera component.
@@ -1242,6 +1316,8 @@ namespace
         addFloatCam("GetLockedDisplayFOV", &RS_FloatCam<GetLockedDisplayFov>);
         addFloatCam("GetRequestedFOV", &RS_FloatCam<GetRequestedFov>);
         addFloatCam("GetRequestedDisplayFOV", &RS_FloatCam<GetRequestedDisplayFov>);
+        addFloatCam("GetSuppressedFOV", &RS_FloatCam<GetSuppressedFov>);
+        addFloatCam("GetSuppressedDisplayFOV", &RS_FloatCam<GetSuppressedDisplayFov>);
 
         auto *cf = CClassStaticFunction::Create(&s_type, "ConvertFormat", "ConvertFormat", &RS_ConvertFormat, flags);
         cf->AddParam("Float", "value");
