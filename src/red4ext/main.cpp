@@ -53,6 +53,26 @@ namespace
 {
     using namespace RED4ext;
 
+    /// Format a message and pass it to the RED4ext logger, which writes it to the plugin's log file.
+    /// \param error Whether the message reports a failure.
+    /// \param format printf-style format string, followed by its arguments.
+    void Log(bool error, const char *format, ...)
+    {
+        if (!g_sdk || !g_sdk->logger)
+            return;
+
+        char msg[256];
+        va_list args;
+        va_start(args, format);
+        std::vsnprintf(msg, sizeof(msg), format, args);
+        va_end(args);
+
+        if (error)
+            g_sdk->logger->Error(g_handle, msg);
+        else
+            g_sdk->logger->Info(g_handle, msg);
+    }
+
     struct FovPair
     {
         float internalFov;
@@ -91,6 +111,8 @@ namespace
     constexpr size_t kEffectiveFovOffset = 0x410;
 
     // Inputs of the resolve above, read to recompute the engine's FOV while the lock replaces it.
+    // The camera update is the override scenes use, its share in the result is the product of both
+    // weights. Some scenes never fade it out again, so it stays until the next load or a reset.
     // The transition blends from the start FOV to the resolved one over its duration.
     constexpr size_t kUpdateWeightOffset = 0x2B8;
     constexpr size_t kBlendWeightOffset = 0x2B4;
@@ -386,6 +408,16 @@ namespace
         return obj && g_baseCameraClass && obj->GetType()->IsA(g_baseCameraClass);
     }
 
+    /// Check whether a script object is the player's FPP camera. The camera override fields are
+    /// only known for it, the vehicle TPP camera uses those offsets for other values.
+    /// \param obj Object passed from REDscript, may be null.
+    /// \return true if obj is a gameFPPCameraComponent.
+    bool IsFppCamera(IScriptable *obj)
+    {
+        return IsCameraComponent(obj) && IsPlayerCamera(obj) && g_fppCameraClass &&
+               obj->GetType()->IsA(g_fppCameraClass);
+    }
+
     /// Get the FOV the lock holds. If it has not been captured yet, the value passed in becomes it.
     /// \param current FOV of the camera that asks, used for the first capture.
     /// \return The locked internal FOV.
@@ -582,6 +614,36 @@ namespace
         return (1.0f - k) * read(kTransitionStartOffset) + k * blend;
     }
 
+    /// Get how much of the FPP camera's FOV comes from the camera override that scenes set.
+    /// \param cam Camera component.
+    /// \return 0 without an override, 1 if the override decides the FOV alone, values in between while
+    ///         it fades, or -1 if cam is not the FPP camera.
+    float GetCameraOverrideWeight(IScriptable *cam)
+    {
+        if (!IsFppCamera(cam))
+            return -1.0f;
+
+        const auto *base = reinterpret_cast<const uint8_t *>(cam);
+        return *reinterpret_cast<const float *>(base + kUpdateWeightOffset) *
+               *reinterpret_cast<const float *>(base + kBlendWeightOffset);
+    }
+
+    /// Drop the camera override by setting both of its weights to 0, which is the state a load
+    /// leaves behind. The next scene that sets an override works as usual.
+    /// \param cam Camera component.
+    /// \return false if cam is not the FPP camera.
+    bool ResetCameraOverride(IScriptable *cam)
+    {
+        if (!IsFppCamera(cam))
+            return false;
+
+        auto *base = reinterpret_cast<uint8_t *>(cam);
+        *reinterpret_cast<float *>(base + kUpdateWeightOffset) = 0.0f;
+        *reinterpret_cast<float *>(base + kBlendWeightOffset) = 0.0f;
+        Log(false, "Camera override reset");
+        return true;
+    }
+
     /// Called through the register-preserving thunk in place of the engine's FOV resolve. While
     /// locked, the engine's value is only recomputed for GetSuppressedFov and never stored in the
     /// camera. The frozen value is written the same way the original tail does.
@@ -699,26 +761,6 @@ namespace
         const auto target = reinterpret_cast<uintptr_t>(&TppGetFovDetour);
         std::memcpy(code + 47, &target, sizeof(target));
         return MakeExecutable(code, sizeof(code));
-    }
-
-    /// Format a message and pass it to the RED4ext logger, which writes it to the plugin's log file.
-    /// \param error Whether the message reports a failure.
-    /// \param format printf-style format string, followed by its arguments.
-    void Log(bool error, const char *format, ...)
-    {
-        if (!g_sdk || !g_sdk->logger)
-            return;
-
-        char msg[256];
-        va_list args;
-        va_start(args, format);
-        std::vsnprintf(msg, sizeof(msg), format, args);
-        va_end(args);
-
-        if (error)
-            g_sdk->logger->Error(g_handle, msg);
-        else
-            g_sdk->logger->Info(g_handle, msg);
     }
 
     /// Everything needed to locate and attach one hook, plus the names used in its log line.
@@ -1187,6 +1229,19 @@ namespace
             *out = fov;
     }
 
+    /// REDscript wrapper for `Bool Name(ref<IScriptable> cam)` functions.
+    template <bool (*Fn)(IScriptable *)>
+    void RS_BoolCam(IScriptable *, CStackFrame *frame, bool *out, int64_t)
+    {
+        Handle<IScriptable> cam;
+        GetParameter(frame, &cam);
+        frame->code++;
+
+        const bool ok = Fn(cam.GetPtr());
+        if (out)
+            *out = ok;
+    }
+
     /// REDscript wrapper for lock functions that take an optional owner ID.
     template <bool (*Fn)(const std::string &)>
     void RS_BoolOwner(IScriptable *, CStackFrame *frame, bool *out, int64_t)
@@ -1318,6 +1373,13 @@ namespace
         addFloatCam("GetRequestedDisplayFOV", &RS_FloatCam<GetRequestedDisplayFov>);
         addFloatCam("GetSuppressedFOV", &RS_FloatCam<GetSuppressedFov>);
         addFloatCam("GetSuppressedDisplayFOV", &RS_FloatCam<GetSuppressedDisplayFov>);
+        addFloatCam("GetCameraOverrideWeight", &RS_FloatCam<GetCameraOverrideWeight>);
+
+        auto *ro = CClassStaticFunction::Create(&s_type, "ResetCameraOverride", "ResetCameraOverride",
+                                                &RS_BoolCam<ResetCameraOverride>, flags);
+        ro->AddParam("handle:IScriptable", "cam");
+        ro->SetReturnType("Bool");
+        s_type.RegisterFunction(ro);
 
         auto *cf = CClassStaticFunction::Create(&s_type, "ConvertFormat", "ConvertFormat", &RS_ConvertFormat, flags);
         cf->AddParam("Float", "value");

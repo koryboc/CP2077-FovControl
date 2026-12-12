@@ -4,6 +4,7 @@ Native **RED4ext** plugin for **Cyberpunk 2077** that provides:
 
 - A **FOV lock** for the player's cameras that blocks every FOV change by the game (scenes, settings, `SetFOV()`), without side effects on other cameras. Several mods can hold the lock at once, each under its own ID.
 - **`ForceFOV`** to apply your own FOV immediately, even inside scenes and while the FOV is locked, without giving control back to the game (see [ForceFOV](#2-forcefov)).
+- A **camera override reset** that ends a scene FOV the game forgot to release, without reloading the save.
 - A **safe FOV range** that clamps `SetFOV()` values outside the renderable range instead of letting them break the image.
 - A precise **FOV conversion** between the engine's **internal FOV** and the **display FOV** shown in the game's Graphics settings.
 - A global **lock gate** to temporarily block any lock state change (Lock/Unlock/Toggle).
@@ -80,6 +81,8 @@ public class FovControlCamera extends IScriptable {
     public func GetRequestedDisplayFOV() -> Float
     public func GetSuppressedFOV() -> Float
     public func GetSuppressedDisplayFOV() -> Float
+    public func GetCameraOverrideWeight() -> Float
+    public func ResetCameraOverride() -> Bool
     public func PendingSetFOV() -> Bool              // deprecated, see PendingSetFOV below
     public func IsPendingSchedulerActive() -> Bool
 }
@@ -177,10 +180,29 @@ component:SetFOV(value)
 FovControl.Init("MyMod"):Camera(component):ForceFOV(value)
 ```
 
-### 3) SetFOV range clamp
+### 3) Camera override reset
+Scenes set the FOV through a camera override that blends over the regular FOV and fades out again when the scene ends. Some scenes never fade it out, so their FOV stays after they are over until the next load, and `SetFOV()` has no visible effect in the meantime. `GetCameraOverrideWeight()` tells how much of the FOV comes from that override, and `ResetCameraOverride()` drops it the same way a load does. A scene that sets a new override later works as usual.
+
+```julia
+    public static native func GetCameraOverrideWeight(cam: ref<IScriptable>) -> Float  // 0 to 1, -1 if cam is not the FPP camera
+    public static native func ResetCameraOverride(cam: ref<IScriptable>) -> Bool        // false if cam is not the FPP camera
+```
+
+The weight is `0` without an override and `1` when the override decides the FOV alone. Values in between mean it is fading in or out. A weight of `1` is normal while a scene runs, so it only means the FOV is stuck once the scene is over. Deciding when that is the case is up to your mod, the plugin never resets anything on its own. Both functions only work on the player's FPP camera, the vehicle TPP camera computes its FOV without this override.
+
+```lua
+local cam = FovControl.Init("MyMod"):FPP()
+if cam:GetCameraOverrideWeight() >= 1 then
+    cam:ResetCameraOverride()
+end
+```
+
+Loading a save replaces the player's cameras, so do not keep the component itself across loads. A camera object from `FPP()` looks it up on every call. While locked, a stuck override is not visible, and `GetSuppressedFOV()` shows the FOV it would cause.
+
+### 4) SetFOV range clamp
 The game's own `SetFOV()` accepts any value, including values it cannot render, which breaks the image. The plugin clamps every call to the range of the conversion table, which is `0.3375` to `172.18606` internally and `0` to `175` in display units. `NaN` becomes the lower bound. This is always active, independent of the lock, and also covers vehicle cameras.
 
-### 4) Internal ↔ Display FOV conversion
+### 5) Internal ↔ Display FOV conversion
 Convert between the engine's **internal FOV** and the **display FOV** seen in the Graphics settings.<br>
 The mapping uses a **monotonic piecewise‑linear** curve handcrafted from measured values. Values between anchors are linearly interpolated, and values outside the table are clamped to its ends.
 
@@ -199,7 +221,7 @@ let engineValue: Float = FovControl.ConvertFormat(100.0, true);        // displa
 
 Every FovControl function that takes or returns a FOV also has a display variant (`ForceDisplayFOV`, `GetLockedDisplayFOV`, `GetRequestedDisplayFOV`, `GetSuppressedDisplayFOV`), so you rarely need `ConvertFormat()` yourself. `GetDisplayFOV()` and `SetDisplayFOV()` work like the game's own `GetFOV()` and `SetFOV()`, only in display units.
 
-### 5) Lock gate
+### 6) Lock gate
 Allows or denies any lock state change, making it possible to hard-block Lock/Unlock/Toggle in certain moments.
 
 ```julia
@@ -210,7 +232,7 @@ Allows or denies any lock state change, making it possible to hard-block Lock/Un
 
 `IsPatchingAllowed()` returns `true` if the FOV resolve hook is installed and the gate is open. If it returns `false`, Lock/Unlock/Toggle are ignored. `PreventPatching()` closes the gate and keeps the current lock state, and `ReleasePatching()` opens it again. Both are safe to call repeatedly.
 
-### 6) Version
+### 7) Version
 ```julia
     public static native func Version() -> String
 }
@@ -254,12 +276,19 @@ public func GetSuppressedFOV() -> Float
 
 @addMethod(CameraComponent)
 public func GetSuppressedDisplayFOV() -> Float
+
+@addMethod(CameraComponent)
+public func GetCameraOverrideWeight() -> Float
+
+@addMethod(CameraComponent)
+public func ResetCameraOverride() -> Bool
 ```
 
 - `GetDisplayFOV()` returns the **Graphics‑style** FOV for the camera.
 - `SetDisplayFOV()` accepts a **display FOV** and sets the corresponding **internal FOV** through the regular setter, clamped to the supported range. While locked it is not shown.
 - `ForceFOV()` / `ForceDisplayFOV()` apply a FOV immediately, also while locked and inside scenes (see [ForceFOV](#2-forcefov)).
 - `GetLockedFOV()`, `GetRequestedFOV()` and `GetSuppressedFOV()` with their display variants show both sides of the lock (see [Locked, requested and suppressed FOV](#locked-requested-and-suppressed-fov)).
+- `GetCameraOverrideWeight()` and `ResetCameraOverride()` find and end a scene FOV that stays after the scene (see [Camera override reset](#3-camera-override-reset)).
 
 ### PendingSetFOV (deprecated)
 ```julia
@@ -419,6 +448,7 @@ The plugin writes to the RED4ext log, one file per game start at `<CP2077>\red4e
 - `TPP FOV setter hooked at exe+0x...` means the range clamp also covers the vehicle TPP camera.
 - `Lock taken by MyMod (owners: MyMod)` and `Lock released by MyMod (owners: none)` are written for every owner change and list who holds the lock afterwards.
 - `Lock captured active camera FOV ...` shows the internal FOV the lock holds after it was turned on.
+- `Camera override reset` is written for every `ResetCameraOverride()` call that reached the FPP camera.
 
 ---
 
@@ -434,6 +464,7 @@ The plugin writes to the RED4ext log, one file per game start at `<CP2077>\red4e
   - `PreventPatching()` blocks **all** lock state changes until `ReleasePatching()`.
 - **SetFOV() has no visible effect**
   - The FOV is locked. Use `ForceFOV()` / `ForceDisplayFOV()` or call `Unlock()` first.
+  - Without a lock, a scene override may still be active. If `GetCameraOverrideWeight()` returns `1` after the scene is over, `ResetCameraOverride()` ends it.
 
 ---
 

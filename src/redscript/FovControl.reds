@@ -100,6 +100,18 @@ public native class FovControl extends IScriptable {
 	/// \return Display FOV, or -1.
 	public static native func GetSuppressedDisplayFOV(cam: ref<IScriptable>) -> Float
 
+	/// Get how much of the FPP camera's FOV comes from the camera override that scenes set. Some
+	/// scenes never fade it out again, so their FOV stays after they end until the next load.
+	/// \param cam Camera component.
+	/// \return 0 without an override, 1 if it decides the FOV alone, values in between while it fades,
+	///         or -1 if cam is not the FPP camera.
+	public static native func GetCameraOverrideWeight(cam: ref<IScriptable>) -> Float
+
+	/// Drop the FPP camera's override, as a load does. Scenes that set a new override later work as usual.
+	/// \param cam Camera component.
+	/// \return false if cam is not the FPP camera.
+	public static native func ResetCameraOverride(cam: ref<IScriptable>) -> Bool
+
 	/// Convert between internal and display FOV. Values outside the table are clamped to its ends.
 	/// \param fov Value to convert.
 	/// \param isSettingsFormat true if fov is a display FOV, false if it is an internal FOV.
@@ -260,6 +272,12 @@ public class FovControlCamera extends IScriptable {
 	/// Same as FovControl.GetSuppressedDisplayFOV().
 	public func GetSuppressedDisplayFOV() -> Float = FovControl.GetSuppressedDisplayFOV(this.GetComponent());
 
+	/// Same as FovControl.GetCameraOverrideWeight().
+	public func GetCameraOverrideWeight() -> Float = FovControl.GetCameraOverrideWeight(this.GetComponent());
+
+	/// Same as FovControl.ResetCameraOverride().
+	public func ResetCameraOverride() -> Bool = FovControl.ResetCameraOverride(this.GetComponent());
+
 	/// Deprecated, use ForceFOV() or ForceDisplayFOV() instead. Same as CameraComponent.PendingSetFOV()
 	/// with this camera's ID.
 	/// \return false without a camera, otherwise see CameraComponent.PendingSetFOV().
@@ -327,6 +345,14 @@ public func GetSuppressedFOV() -> Float = FovControl.GetSuppressedFOV(this);
 /// Same as FovControl.GetSuppressedDisplayFOV(this).
 @addMethod(CameraComponent)
 public func GetSuppressedDisplayFOV() -> Float = FovControl.GetSuppressedDisplayFOV(this);
+
+/// Same as FovControl.GetCameraOverrideWeight(this).
+@addMethod(CameraComponent)
+public func GetCameraOverrideWeight() -> Float = FovControl.GetCameraOverrideWeight(this);
+
+/// Same as FovControl.ResetCameraOverride(this).
+@addMethod(CameraComponent)
+public func ResetCameraOverride() -> Bool = FovControl.ResetCameraOverride(this);
 
 /// Cached vehicle TPP camera of the player, filled by GetTPPCameraComponent().
 @if(ModuleExists("Codeware"))
