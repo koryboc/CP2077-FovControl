@@ -7,6 +7,7 @@ Native **RED4ext** plugin for **Cyberpunk 2077** that provides:
 - A **camera override reset** that ends a scene FOV the game forgot to release, without reloading the save.
 - A **safe FOV range** that clamps `SetFOV()` values outside the renderable range instead of letting them break the image.
 - A precise **FOV conversion** between the engine's **internal FOV** and the **display FOV** shown in the game's Graphics settings.
+- A wider **FOV slider range** in the Graphics settings, without editing the game's `options.json` after every update.
 - A global **lock gate** to temporarily block any lock state change (Lock/Unlock/Toggle).
 
 Works with the latest **RED4ext**. All native functions are exposed to **REDscript** and therefore callable from **CET**.
@@ -232,7 +233,31 @@ Allows or denies any lock state change, making it possible to hard-block Lock/Un
 
 `IsPatchingAllowed()` returns `true` if the FOV resolve hook is installed and the gate is open. If it returns `false`, Lock/Unlock/Toggle are ignored. `PreventPatching()` closes the gate and keeps the current lock state, and `ReleasePatching()` opens it again. Both are safe to call repeatedly.
 
-### 7) Version
+### 7) Settings FOV range
+The FOV slider in the Graphics settings only goes from 70 to 100, because that range comes from the game's `options.json`. Editing that file works, but every game update replaces it. `SetSettingsFOVRange()` changes the range instead and keeps it. The slider then shows the new range, and the game's own `ConfigVarFloat.SetValue()` accepts every value within it.
+
+```julia
+    public static native func SetSettingsFOVRange(min: Float, max: Float) -> Bool  // display FOV, clamped to 30 to 175
+    public static native func ResetSettingsFOVRange() -> Bool                      // range from options.json
+    public static native func GetSettingsFOVMin() -> Float                         // display FOV, -1 if not available yet
+    public static native func GetSettingsFOVMax() -> Float                         // display FOV, -1 if not available yet
+```
+
+All values are display FOV as shown in the menu and are clamped to `30` to `175`. If `min` is not below `max` after that, `SetSettingsFOVRange()` returns `false` and nothing changes. Narrowing the range leaves the current value alone, so a mod that does it should set a value within the new range itself, for example with `ConfigVarFloat.SetValue()` followed by `UserSettings.ConfirmChanges()`. The functions return `false` or `-1` until the game has finished starting up.
+
+The range is kept in `config.ini` next to the DLL, which `SetSettingsFOVRange()` creates if needed. FOV Control does not ship this file, and as long as it has no `MinValue` and `MaxValue`, the plugin leaves the slider and its value alone. The file can also be written by hand.
+
+```ini
+[GraphicsSettingsFOV]
+MinValue=70
+MaxValue=120
+```
+
+The plugin applies the range as soon as the game runs, clamped the same way, and ignores it with a log line if `MinValue` is not below `MaxValue`. While a range is configured, every FOV you confirm in the Graphics settings is remembered as `Value` in the same section. `ResetSettingsFOVRange()` restores the range from `options.json` and deletes `config.ini` again.
+
+The remembered value is needed because the game drops a saved FOV outside the original range while it loads. On the next start the plugin puts `Value` back, clamped to `MinValue` and `MaxValue`, and confirms it, so the Graphics menu shows no pending change. If other settings are still waiting for confirmation at that moment, the FOV is left alone and the log says so. A FOV above the original maximum that was saved before the range was configured has to be set once more in the menu.
+
+### 8) Version
 ```julia
     public static native func Version() -> String
 }
@@ -369,6 +394,10 @@ Both variants set the internal engine FOV to `68.2379837` (display `100`) for th
    ```
    <Cyberpunk 2077>\red4ext\logs\fovcontrol-*.log
    ```
+4. Optionally, widen the FOV slider in the Graphics settings. The range is kept in a `config.ini` next to the DLL (see [Settings FOV range](#7-settings-fov-range)):
+   ```
+   <Cyberpunk 2077>\red4ext\plugins\FovControl\config.ini
+   ```
 
 ---
 
@@ -448,6 +477,12 @@ The plugin writes to the RED4ext log, one file per game start at `<CP2077>\red4e
 - `TPP FOV setter hooked at exe+0x...` means the range clamp also covers the vehicle TPP camera.
 - `Lock taken by MyMod (owners: MyMod)` and `Lock released by MyMod (owners: none)` are written for every owner change and list who holds the lock afterwards.
 - `Lock captured active camera FOV ...` shows the internal FOV the lock holds after it was turned on.
+- `Settings FOV range set to 70.0 - 120.0` shows the slider range after `config.ini` or `SetSettingsFOVRange()` changed it. Without a range in `config.ini` there is no such line, which is the default.
+- `Settings FOV range in config.ini ignored` means `MinValue` is not below `MaxValue` once both are clamped to `30` to `175`.
+- `Settings FOV 115.0 remembered in config.ini` is written whenever a FOV is confirmed in the Graphics settings while a range is configured.
+- `Settings FOV 115.0 restored from config.ini` means the game dropped the saved FOV because it was outside the original range, and the remembered value has been put back.
+- `Settings FOV listener could not be started` means confirmed FOV changes are no longer remembered, usually because `FovControl.reds` is missing or outdated.
+- `Settings FOV range could not be located` and the other `Settings FOV range: ...` errors mean the game changed how it stores its settings, so the slider keeps its original range.
 - `Camera override reset` is written for every `ResetCameraOverride()` call that reached the FPP camera.
 
 ---
@@ -462,6 +497,8 @@ The plugin writes to the RED4ext log, one file per game start at `<CP2077>\red4e
   - Another mod may hold the lock. The `Lock taken by` lines in the FovControl log show who.
 - **Lock/Unlock/Toggle return false although the hook is installed**
   - `PreventPatching()` blocks **all** lock state changes until `ReleasePatching()`.
+- **The FOV slider still ends at 100**
+  - Check the FovControl log for the `Settings FOV range` lines and make sure `config.ini` sits next to `FovControl.dll`.
 - **SetFOV() has no visible effect**
   - The FOV is locked. Use `ForceFOV()` / `ForceDisplayFOV()` or call `Unlock()` first.
   - Without a lock, a scene override may still be active. If `GetCameraOverrideWeight()` returns `1` after the scene is over, `ResetCameraOverride()` ends it.

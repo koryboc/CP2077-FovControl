@@ -16,12 +16,15 @@
 #include <RED4ext/Scripting/IScriptable.hpp>
 #include <RED4ext/Scripting/Stack.hpp>
 #include <RED4ext/Scripting/Utils.hpp>
+#include <RED4ext/Scripting/Natives/ScriptGameInstance.hpp>
+#include <RED4ext/GameStates.hpp>
 #include <RED4ext/Handle.hpp>
 #include <atomic>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <string>
 #include <vector>
 #include <Windows.h>
@@ -1288,6 +1291,484 @@ namespace
             *out = ConvertFormat(value, inverse);
     }
 
+    // The FOV slider in the Graphics settings is the config var FieldOfView in /graphics/basic. Its range
+    // comes from options.json, and ConfigVarFloat.SetValue() clamps every value to it.
+    constexpr size_t kConfigVarNativeOffset = 0x40;
+    constexpr size_t kConfigVarScanStart = 0x40;
+    constexpr size_t kConfigVarScanEnd = 0x100;
+
+    // Accepted bounds for MinValue and MaxValue, in display FOV. Wider than anyone plays, but it keeps
+    // a typo in config.ini from turning the slider into something unusable.
+    constexpr float kSettingsRangeLowest = 30.0f;
+    constexpr float kSettingsRangeHighest = 175.0f;
+    constexpr const wchar_t *kConfigSection = L"GraphicsSettingsFOV";
+
+    float g_settingsOriginalMin = 0.0f;
+    float g_settingsOriginalMax = 0.0f;
+    bool g_hasSettingsOriginal = false;
+    bool g_settingsConfigDone = false;
+    bool g_settingsRangeConfigured = false;
+
+    /// Log a failed step of the settings lookup once, so a retry every frame does not flood the log.
+    /// \param flag Per-step flag that remembers whether the step was logged.
+    /// \param step Description of the failed step.
+    void LogSettingsFailure(bool &flag, const char *step)
+    {
+        if (flag)
+            return;
+        flag = true;
+        Log(true, "Settings FOV range: %s", step);
+    }
+
+    /// Find GetSettingsSystem, a static function of GameInstance (native name ScriptGameInstance).
+    /// \return The function, or nullptr if it does not exist.
+    CBaseFunction *FindGetSettingsSystem()
+    {
+        auto *rtti = CRTTISystem::Get();
+        for (const char *name : {"ScriptGameInstance", "GameInstance"})
+        {
+            auto *type = rtti->GetClass(name);
+            if (auto *func = type ? type->GetFunction("GetSettingsSystem") : nullptr)
+                return func;
+        }
+
+        return nullptr;
+    }
+
+    /// Get the game's UserSettings object through GameInstance.GetSettingsSystem().
+    /// \return The UserSettings, or an empty handle if the settings system is not available yet.
+    Handle<IScriptable> GetSettingsSystem()
+    {
+        static bool noFunc = false;
+        static bool noSettings = false;
+
+        auto *getSettings = FindGetSettingsSystem();
+        if (!getSettings)
+        {
+            LogSettingsFailure(noFunc, "GetSettingsSystem not found");
+            return {};
+        }
+
+        if (!CGameEngine::Get() || !CGameEngine::Get()->framework || !CGameEngine::Get()->framework->gameInstance)
+            return {};
+
+        ScriptGameInstance game;
+        StackArgs_t settingsArgs;
+        settingsArgs.emplace_back(nullptr, &game);
+        Handle<IScriptable> settings;
+        if (!ExecuteFunction(static_cast<void *>(nullptr), getSettings, &settings, settingsArgs) || !settings)
+        {
+            LogSettingsFailure(noSettings, "GetSettingsSystem returned nothing");
+            return {};
+        }
+
+        return settings;
+    }
+
+    /// Get the config var behind the FOV slider through the game's own script API.
+    /// \return The ConfigVarFloat, or an empty handle if the settings system is not available yet.
+    Handle<IScriptable> GetFovSettingVar()
+    {
+        static bool noGetVar = false;
+        static bool noVar = false;
+
+        auto settings = GetSettingsSystem();
+        if (!settings)
+            return {};
+
+        auto *getVar = settings->GetType()->GetFunction("GetVar");
+        if (!getVar)
+        {
+            LogSettingsFailure(noGetVar, "GetVar not found");
+            return {};
+        }
+
+        CName group = "/graphics/basic";
+        CName name = "FieldOfView";
+        StackArgs_t varArgs;
+        varArgs.emplace_back(nullptr, &group);
+        varArgs.emplace_back(nullptr, &name);
+        Handle<IScriptable> var;
+        if (!ExecuteFunction(settings.GetPtr(), getVar, &var, varArgs) || !var)
+        {
+            LogSettingsFailure(noVar, "GetVar returned nothing for /graphics/basic FieldOfView");
+            return {};
+        }
+
+        return var;
+    }
+
+    /// Call one of the parameterless Float getters of a config var.
+    /// \param var Config var.
+    /// \param name Function name, e.g. "GetMinValue".
+    /// \param value Result on success.
+    /// \return true if the call succeeded.
+    bool CallVarGetter(IScriptable *var, const char *name, float &value)
+    {
+        auto *func = var->GetType()->GetFunction(name);
+        return func && ExecuteFunction(var, func, &value);
+    }
+
+    /// Find min, max and step of the FOV slider in the native settings var. The script getters tell the
+    /// current values, and the one place where all three follow each other is where they are stored.
+    /// \return Pointer to min, followed by max and step, or nullptr if they could not be located.
+    float *LocateFovSettingRange()
+    {
+        auto var = GetFovSettingVar();
+        float min = 0.0f;
+        float max = 0.0f;
+        float step = 0.0f;
+        if (!var || !CallVarGetter(var.GetPtr(), "GetMinValue", min) ||
+            !CallVarGetter(var.GetPtr(), "GetMaxValue", max) || !CallVarGetter(var.GetPtr(), "GetStepValue", step))
+            return nullptr;
+
+        auto *native = *reinterpret_cast<uint8_t **>(reinterpret_cast<uint8_t *>(var.GetPtr()) + kConfigVarNativeOffset);
+        if (!native)
+            return nullptr;
+
+        float *found = nullptr;
+        for (size_t offset = kConfigVarScanStart; offset + 3 * sizeof(float) <= kConfigVarScanEnd; offset += sizeof(float))
+        {
+            auto *range = reinterpret_cast<float *>(native + offset);
+            if (range[0] != min || range[1] != max || range[2] != step)
+                continue;
+
+            if (found)
+                return nullptr;
+            found = range;
+        }
+
+        return found;
+    }
+
+    /// Clamp a slider range to the accepted bounds.
+    /// \param min Lowest display FOV, clamped in place.
+    /// \param max Highest display FOV, clamped in place.
+    /// \return false if a value is NaN or min is not below max after clamping.
+    bool ClampSettingsRange(float &min, float &max)
+    {
+        if (min != min || max != max)
+            return false;
+
+        min = min < kSettingsRangeLowest ? kSettingsRangeLowest : (min > kSettingsRangeHighest ? kSettingsRangeHighest : min);
+        max = max < kSettingsRangeLowest ? kSettingsRangeLowest : (max > kSettingsRangeHighest ? kSettingsRangeHighest : max);
+        return min < max;
+    }
+
+    /// Build the path of a file in the plugin's own folder, next to FovControl.dll.
+    /// \param name File name.
+    /// \return Full path, or an empty string if the module path is not available.
+    std::wstring GetPluginFile(const wchar_t *name)
+    {
+        HMODULE module = nullptr;
+        wchar_t path[MAX_PATH] = {};
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                reinterpret_cast<LPCWSTR>(&GetPluginFile), &module) ||
+            !GetModuleFileNameW(module, path, MAX_PATH))
+            return {};
+
+        std::wstring file(path);
+        return file.substr(0, file.find_last_of(L"\\/") + 1) + name;
+    }
+
+    /// Read a number from the GraphicsSettingsFOV section of config.ini.
+    /// \param key Key name.
+    /// \param value Number on success.
+    /// \return true if the key exists.
+    bool ReadConfigNumber(const wchar_t *key, float &value)
+    {
+        const auto file = GetPluginFile(L"config.ini");
+        wchar_t text[32] = {};
+        if (file.empty() || !GetPrivateProfileStringW(kConfigSection, key, L"", text, 32, file.c_str()))
+            return false;
+
+        value = static_cast<float>(_wtof(text));
+        return true;
+    }
+
+    /// Write a number to the GraphicsSettingsFOV section of config.ini, creating the file if needed.
+    /// \param key Key name.
+    /// \param value Number to write.
+    /// \return true if it was written.
+    bool WriteConfigNumber(const wchar_t *key, float value)
+    {
+        const auto file = GetPluginFile(L"config.ini");
+        wchar_t text[32] = {};
+        std::swprintf(text, 32, L"%g", value);
+        return !file.empty() && WritePrivateProfileStringW(kConfigSection, key, text, file.c_str());
+    }
+
+    /// Set the slider range in the settings var, without touching config.ini. The first change keeps
+    /// the original range from options.json for ResetSettingsFovRange.
+    /// \param min Lowest display FOV.
+    /// \param max Highest display FOV.
+    /// \return false if the settings var is not available.
+    bool ApplySettingsFovRange(float min, float max)
+    {
+        float *range = LocateFovSettingRange();
+        if (!range)
+        {
+            Log(true, "Settings FOV range could not be located");
+            return false;
+        }
+
+        if (!g_hasSettingsOriginal)
+        {
+            g_settingsOriginalMin = range[0];
+            g_settingsOriginalMax = range[1];
+            g_hasSettingsOriginal = true;
+        }
+
+        range[0] = min;
+        range[1] = max;
+        Log(false, "Settings FOV range set to %.1f - %.1f", min, max);
+        return true;
+    }
+
+    /// Remember the current FOV of the settings in config.ini. Only while a range is configured.
+    /// \return true if the value was written to config.ini.
+    bool RememberSettingsFov()
+    {
+        if (!g_settingsRangeConfigured)
+            return false;
+
+        auto var = GetFovSettingVar();
+        float value = 0.0f;
+        if (!var || !CallVarGetter(var.GetPtr(), "GetValue", value))
+        {
+            Log(true, "Settings FOV could not be read after a confirmed change");
+            return false;
+        }
+
+        if (!WriteConfigNumber(L"Value", value))
+        {
+            Log(true, "Settings FOV %.1f could not be written to config.ini", value);
+            return false;
+        }
+
+        Log(false, "Settings FOV %.1f remembered in config.ini", value);
+        return true;
+    }
+
+    /// Start the REDscript listener that reports confirmed FOV changes. The handle is never released,
+    /// because a static Handle would be destroyed at process exit after the game freed its scripts.
+    void StartSettingsListener()
+    {
+        static Handle<IScriptable> *listener = nullptr;
+        if (listener)
+            return;
+
+        auto *type = CRTTISystem::Get()->GetClass("FovControlSettingsListener");
+        auto *registerFunc = type ? type->GetFunction("Register") : nullptr;
+        auto *instance = registerFunc ? static_cast<IScriptable *>(type->CreateInstance(true)) : nullptr;
+        if (!instance)
+        {
+            Log(true, "Settings FOV listener could not be started, changes are not remembered");
+            return;
+        }
+
+        Handle<IScriptable> created(instance);
+        CName group = "/graphics/basic";
+        uint64_t ignored[4] = {};
+        StackArgs_t args;
+        args.emplace_back(nullptr, &group);
+        if (!ExecuteFunction(instance, registerFunc, ignored, args))
+        {
+            Log(true, "Settings FOV listener could not be registered, changes are not remembered");
+            return;
+        }
+
+        listener = new Handle<IScriptable>(created);
+    }
+
+    /// Put the remembered FOV back into the settings var if the game dropped it for being outside the
+    /// original range. Called right after the range from config.ini is applied.
+    /// \param min Lowest display FOV of the configured range.
+    /// \param max Highest display FOV of the configured range.
+    void RestoreRememberedSettingsFov(float min, float max)
+    {
+        float saved = 0.0f;
+        auto var = GetFovSettingVar();
+        if (!var || !ReadConfigNumber(L"Value", saved) || saved != saved)
+            return;
+
+        saved = saved < min ? min : (saved > max ? max : saved);
+
+        float current = 0.0f;
+        if (!CallVarGetter(var.GetPtr(), "GetValue", current) || saved == current)
+            return;
+
+        // A script SetValue() leaves the change waiting for confirmation, which the Graphics menu marks
+        // and reverts unless the player confirms. Other pending changes must not be confirmed with it.
+        auto settings = GetSettingsSystem();
+        auto *needsConfirm = settings ? settings->GetType()->GetFunction("NeedsConfirmation") : nullptr;
+        auto *confirm = settings ? settings->GetType()->GetFunction("ConfirmChanges") : nullptr;
+        bool pending = true;
+        if (!needsConfirm || !confirm || !ExecuteFunction(settings.GetPtr(), needsConfirm, &pending) || pending)
+        {
+            Log(true, "Settings FOV %.1f from config.ini not restored, other changes await confirmation", saved);
+            return;
+        }
+
+        uint64_t ignored[4] = {};
+        auto *setValue = var->GetType()->GetFunction("SetValue");
+        StackArgs_t args;
+        args.emplace_back(nullptr, &saved);
+        if (!setValue || !ExecuteFunction(var.GetPtr(), setValue, ignored, args))
+        {
+            Log(true, "Settings FOV %.1f from config.ini could not be restored", saved);
+            return;
+        }
+
+        StackArgs_t noArgs;
+        ExecuteFunction(settings.GetPtr(), confirm, ignored, noArgs);
+        Log(false, "Settings FOV %.1f restored from config.ini", saved);
+    }
+
+    /// Change the range of the FOV slider in the Graphics settings and keep it in config.ini, which is
+    /// created if needed. From then on confirmed FOV changes are remembered there as well.
+    /// \param min Lowest display FOV, clamped to 30 to 175.
+    /// \param max Highest display FOV, clamped to 30 to 175.
+    /// \return false if a value is NaN, min is not below max after clamping, the settings var is not
+    ///         available or config.ini could not be written.
+    bool SetSettingsFovRange(float min, float max)
+    {
+        if (!ClampSettingsRange(min, max) || !ApplySettingsFovRange(min, max))
+            return false;
+
+        if (!WriteConfigNumber(L"MinValue", min) || !WriteConfigNumber(L"MaxValue", max))
+        {
+            Log(true, "Settings FOV range could not be written to config.ini");
+            return false;
+        }
+
+        g_settingsRangeConfigured = true;
+        StartSettingsListener();
+        return true;
+    }
+
+    /// Restore the range of the FOV slider from options.json and delete config.ini, so the plugin leaves
+    /// the slider alone from then on.
+    /// \return true if the original range is in place.
+    bool ResetSettingsFovRange()
+    {
+        const bool restored = g_hasSettingsOriginal ? ApplySettingsFovRange(g_settingsOriginalMin, g_settingsOriginalMax)
+                                                    : LocateFovSettingRange() != nullptr;
+        if (!restored)
+            return false;
+
+        const auto file = GetPluginFile(L"config.ini");
+        if (!file.empty() && !DeleteFileW(file.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND)
+            Log(true, "config.ini could not be deleted");
+
+        g_settingsRangeConfigured = false;
+        return true;
+    }
+
+    /// Read one bound of the FOV slider in the Graphics settings.
+    /// \param getter "GetMinValue" or "GetMaxValue".
+    /// \return Display FOV, or -1 if the settings var is not available.
+    float GetSettingsFovBound(const char *getter)
+    {
+        auto var = GetFovSettingVar();
+        float value = -1.0f;
+        return var && CallVarGetter(var.GetPtr(), getter, value) ? value : -1.0f;
+    }
+
+    /// Get the lowest display FOV of the slider in the Graphics settings.
+    float GetSettingsFovMin()
+    {
+        return GetSettingsFovBound("GetMinValue");
+    }
+
+    /// Get the highest display FOV of the slider in the Graphics settings.
+    float GetSettingsFovMax()
+    {
+        return GetSettingsFovBound("GetMaxValue");
+    }
+
+    /// Apply the slider range from config.ini next to the DLL. Without a config.ini that holds both
+    /// MinValue and MaxValue, the plugin leaves the slider and its value alone.
+    /// \return true once there is nothing left to do, false while the settings var is not available yet.
+    bool TryApplySettingsConfig()
+    {
+        if (g_settingsConfigDone)
+            return true;
+
+        float min = 0.0f;
+        float max = 0.0f;
+        if (!ReadConfigNumber(L"MinValue", min) || !ReadConfigNumber(L"MaxValue", max))
+        {
+            g_settingsConfigDone = true;
+            return true;
+        }
+
+        if (!ClampSettingsRange(min, max))
+        {
+            g_settingsConfigDone = true;
+            Log(true, "Settings FOV range in config.ini ignored, MinValue must stay below MaxValue within 30 to 175");
+            return true;
+        }
+
+        if (!GetFovSettingVar())
+            return false;
+
+        g_settingsConfigDone = true;
+        if (!ApplySettingsFovRange(min, max))
+            return true;
+
+        g_settingsRangeConfigured = true;
+        RestoreRememberedSettingsFov(min, max);
+        StartSettingsListener();
+        return true;
+    }
+
+    /// Game state callback that retries the config every frame until the settings system answers.
+    /// \return Always true, as RED4ext expects for game state callbacks.
+    bool ApplySettingsConfig(CGameApplication *)
+    {
+        TryApplySettingsConfig();
+        return true;
+    }
+
+    /// REDscript wrapper for `Bool OnSettingsVarModified(CName varName, Int32 reason)`, called by
+    /// FovControlSettingsListener for every change in /graphics/basic. Reason 0 is Accepted.
+    void RS_OnSettingsVarModified(IScriptable *, CStackFrame *frame, bool *out, int64_t)
+    {
+        CName varName;
+        int32_t reason = -1;
+        GetParameter(frame, &varName);
+        GetParameter(frame, &reason);
+        frame->code++;
+
+        const bool ok = varName == CName("FieldOfView") && reason == 0 && RememberSettingsFov();
+        if (out)
+            *out = ok;
+    }
+
+    /// REDscript wrapper for static Float() functions without parameters.
+    template <float (*Fn)()>
+    void RS_FloatNoArgs(IScriptable *, CStackFrame *frame, float *out, int64_t)
+    {
+        frame->code++;
+        if (out)
+            *out = Fn();
+    }
+
+    /// REDscript wrapper for `Bool SetSettingsFOVRange(Float min, Float max)`.
+    void RS_SetSettingsFovRange(IScriptable *, CStackFrame *frame, bool *out, int64_t)
+    {
+        float min = 0.0f;
+        float max = 0.0f;
+        GetParameter(frame, &min);
+        GetParameter(frame, &max);
+        frame->code++;
+
+        const bool ok = SetSettingsFovRange(min, max);
+        if (out)
+            *out = ok;
+    }
+
     /// REDscript wrapper for `String Version()`.
     void RS_Version(IScriptable*, CStackFrame* frame, CString* out, int64_t)
     {
@@ -1390,6 +1871,32 @@ namespace
         auto* fv = CClassStaticFunction::Create(&s_type, "Version", "Version", &RS_Version, flags);
         fv->SetReturnType("String");
         s_type.RegisterFunction(fv);
+
+        auto *sr = CClassStaticFunction::Create(&s_type, "SetSettingsFOVRange", "SetSettingsFOVRange",
+                                                &RS_SetSettingsFovRange, flags);
+        sr->AddParam("Float", "min");
+        sr->AddParam("Float", "max");
+        sr->SetReturnType("Bool");
+        s_type.RegisterFunction(sr);
+
+        addBoolNoArgs("ResetSettingsFOVRange", &RS_BoolNoArgs<ResetSettingsFovRange>);
+
+        auto *sm = CClassStaticFunction::Create(&s_type, "OnSettingsVarModified", "OnSettingsVarModified",
+                                                &RS_OnSettingsVarModified, flags);
+        sm->AddParam("CName", "varName");
+        sm->AddParam("Int32", "reason");
+        sm->SetReturnType("Bool");
+        s_type.RegisterFunction(sm);
+
+        auto addFloatNoArgs = [&](const char *name, auto func)
+        {
+            auto *fn = CClassStaticFunction::Create(&s_type, name, name, func, flags);
+            fn->SetReturnType("Float");
+            s_type.RegisterFunction(fn);
+        };
+
+        addFloatNoArgs("GetSettingsFOVMin", &RS_FloatNoArgs<GetSettingsFovMin>);
+        addFloatNoArgs("GetSettingsFOVMax", &RS_FloatNoArgs<GetSettingsFovMax>);
     }
 }
 
@@ -1404,6 +1911,10 @@ RED4EXT_C_EXPORT bool RED4EXT_CALL Main(RED4ext::v1::PluginHandle handle, RED4ex
         auto *rtti = RED4ext::CRTTISystem::Get();
         rtti->AddRegisterCallback(RegisterTypes);
         rtti->AddPostRegisterCallback(PostRegisterTypes);
+
+        static RED4ext::v1::GameState running{nullptr, ApplySettingsConfig, nullptr};
+        if (sdk->gameStates)
+            sdk->gameStates->Add(handle, RED4ext::EGameStateType::Running, &running);
     }
     return true;
 }

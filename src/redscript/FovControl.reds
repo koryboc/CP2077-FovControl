@@ -118,6 +118,33 @@ public native class FovControl extends IScriptable {
 	/// \return The value in the other format.
 	public static native func ConvertFormat(fov: Float, isSettingsFormat: Bool) -> Float
 
+	/// Change the range of the FOV slider in the Graphics settings, in display FOV, and keep it in
+	/// config.ini next to the plugin. The game's own SetValue() and the slider accept the new range
+	/// afterwards. The current value is not changed, even if it lies outside the new range.
+	/// \param min Lowest display FOV, clamped to 30 to 175.
+	/// \param max Highest display FOV, clamped to 30 to 175.
+	/// \return false if min is not below max after clamping, the settings are not available yet or
+	///         config.ini could not be written.
+	public static native func SetSettingsFOVRange(min: Float, max: Float) -> Bool
+
+	/// Restore the range of the FOV slider from options.json and delete config.ini.
+	/// \return false if the settings are not available yet.
+	public static native func ResetSettingsFOVRange() -> Bool
+
+	/// Get the lowest display FOV of the slider in the Graphics settings.
+	/// \return Display FOV, or -1 if the settings are not available yet.
+	public static native func GetSettingsFOVMin() -> Float
+
+	/// Get the highest display FOV of the slider in the Graphics settings.
+	/// \return Display FOV, or -1 if the settings are not available yet.
+	public static native func GetSettingsFOVMax() -> Float
+
+	/// Internal, called by FovControlSettingsListener for every change in /graphics/basic.
+	/// \param varName Name of the changed var.
+	/// \param reason ConfigChangeReason as a number.
+	/// \return true if a confirmed FOV was remembered in config.ini.
+	public static native func OnSettingsVarModified(varName: CName, reason: Int32) -> Bool
+
 	/// Get the plugin version.
 	/// \return Version string, e.g. "2.50.1".
 	public static native func Version() -> String
@@ -291,6 +318,14 @@ public class FovControlCamera extends IScriptable {
 	public func IsPendingSchedulerActive() -> Bool {
 		let comp = this.GetComponent();
 		return IsDefined(comp) ? comp.IsPendingSchedulerActive() : false;
+	}
+}
+
+/// Remembers the FOV from the Graphics settings in config.ini whenever the player confirms a change.
+/// The plugin creates and registers it once a slider range is configured, it is not meant for mods.
+public class FovControlSettingsListener extends ConfigVarListener {
+	protected cb func OnVarModified(groupPath: CName, varName: CName, varType: ConfigVarType, reason: ConfigChangeReason) {
+		FovControl.OnSettingsVarModified(varName, EnumInt(reason));
 	}
 }
 
