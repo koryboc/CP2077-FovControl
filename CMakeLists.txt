@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.25)
 
 project(FovControl VERSION 2.50.3 LANGUAGES CXX)
 
@@ -6,7 +6,8 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS OFF)
 add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
 
-add_subdirectory(deps/red4ext.sdk)
+# SYSTEM keeps warnings from the SDK headers out of the build output. Our own code still gets all of them.
+add_subdirectory(deps/red4ext.sdk SYSTEM)
 
 add_library(FovControl SHARED src/red4ext/main.cpp)
 
@@ -23,14 +24,20 @@ endif()
 
 target_link_libraries(FovControl PRIVATE RED4ext.SDK)
 
+get_target_property(SDK_TYPE RED4ext.SDK TYPE)
+
+# The SDK sources compile with hundreds of warnings that are not ours to fix.
+if(NOT SDK_TYPE STREQUAL "INTERFACE_LIBRARY")
+  target_compile_options(RED4ext.SDK PRIVATE /w)
+endif()
+
 # build.sh fills this with symlinks for SDK includes whose case does not match the files on disk.
 set(SDK_CASE_FIX_DIR ${CMAKE_BINARY_DIR}/sdk-case-fix)
 if(EXISTS ${SDK_CASE_FIX_DIR})
-  get_target_property(SDK_TYPE RED4ext.SDK TYPE)
   if(SDK_TYPE STREQUAL "INTERFACE_LIBRARY")
-    target_include_directories(RED4ext.SDK INTERFACE ${SDK_CASE_FIX_DIR})
+    target_include_directories(RED4ext.SDK SYSTEM INTERFACE ${SDK_CASE_FIX_DIR})
   else()
-    target_include_directories(RED4ext.SDK PUBLIC ${SDK_CASE_FIX_DIR})
+    target_include_directories(RED4ext.SDK SYSTEM PUBLIC ${SDK_CASE_FIX_DIR})
   endif()
 endif()
 

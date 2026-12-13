@@ -373,7 +373,7 @@ Both variants set the internal engine FOV to `68.2379837` (display `100`) for th
 - [Codeware](https://github.com/psiberx/cp2077-codeware) (for the vehicle TPP camera helpers)
 
 ### For developers (to build from source)
-- [CMake ≥ 3.20](https://cmake.org/cmake/help/v3.20/release/3.20.html)
+- [CMake ≥ 3.25](https://cmake.org/cmake/help/v3.25/release/3.25.html)
 - [RED4ext.SDK](https://github.com/WopsS/RED4ext.SDK) (submodule in `deps/red4ext.sdk`)
 - Either **Windows (x64)** with [MSVC 2022](https://aka.ms/vc14/vc_redist.x64.exe) (or compatible)
 - Or **Linux** with `clang-cl`, `lld-link`, the LLVM tools (`llvm-lib`, `llvm-mt`, `llvm-rc`), Ninja and a Windows SDK/CRT splatted by [xwin](https://github.com/Jake-Shadle/xwin) to `~/.xwin`
