@@ -237,16 +237,16 @@ Allows or denies any lock state change, making it possible to hard-block Lock/Un
 The FOV slider in the Graphics settings only goes from 70 to 100, because that range comes from the game's `options.json`. Editing that file works, but every game update replaces it. `SetSettingsFOVRange()` changes the range instead and keeps it. The slider then shows the new range, and the game's own `ConfigVarFloat.SetValue()` accepts every value within it.
 
 ```julia
-    public static native func SetSettingsFOVRange(min: Float, max: Float) -> Bool  // display FOV, clamped to 30 to 175
-    public static native func ResetSettingsFOVRange() -> Bool                      // range from options.json
-    public static native func IsSettingsFOVRangeConfigured() -> Bool               // true while FOV Control manages the range
-    public static native func GetSettingsFOVMin() -> Float                         // display FOV, -1 if not available yet
-    public static native func GetSettingsFOVMax() -> Float                         // display FOV, -1 if not available yet
+    public static native func SetSettingsFOVRange(min: Float, max: Float, opt value: Float) -> Bool  // display FOV, clamped to 30 to 175
+    public static native func ResetSettingsFOVRange() -> Bool                                        // range from options.json
+    public static native func IsSettingsFOVRangeConfigured() -> Bool                                 // true while FOV Control manages the range
+    public static native func GetSettingsFOVMin() -> Float                                           // display FOV, -1 if not available yet
+    public static native func GetSettingsFOVMax() -> Float                                           // display FOV, -1 if not available yet
 ```
 
 All values are display FOV as shown in the menu and are clamped to `30` to `175`. If `min` is not below `max` after that, `SetSettingsFOVRange()` returns `false` and nothing changes. Narrowing the range leaves the current value alone, so a mod that does it should set a value within the new range itself, for example with `ConfigVarFloat.SetValue()` followed by `UserSettings.ConfirmChanges()`. The functions return `false` or `-1` until the game has finished starting up.
 
-The range is kept in `config.ini` next to the DLL, which `SetSettingsFOVRange()` creates if needed. FOV Control does not ship this file, and as long as it has no `MinValue` and `MaxValue`, the plugin leaves the slider and its value alone. The file can also be written by hand.
+The range is kept in `config.ini` next to the DLL, which `SetSettingsFOVRange()` creates if needed. Its optional `value` is written there as `Value` too, clamped to the new range, so a mod can hand over the FOV the player had before when it sets up the range again after a reset. FOV Control does not ship this file, and as long as it has no `MinValue` and `MaxValue`, the plugin leaves the slider and its value alone. The file can also be written by hand.
 
 ```ini
 [GraphicsSettingsFOV]

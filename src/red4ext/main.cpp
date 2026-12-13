@@ -1642,9 +1642,10 @@ namespace
     /// is created if needed. From then on confirmed FOV changes are remembered there as well.
     /// \param min Lowest display FOV, clamped to 30 to 175.
     /// \param max Highest display FOV, clamped to 30 to 175.
-    /// \return false if a value is NaN, min is not below max after clamping, the settings var is not
+    /// \param value FOV to keep as Value in config.ini, clamped to min and max. 0 or NaN leaves Value alone.
+    /// \return false if min or max is NaN, min is not below max after clamping, the settings var is not
     ///         available or config.ini could not be written.
-    bool SetSettingsFovRange(float min, float max)
+    bool SetSettingsFovRange(float min, float max, float value)
     {
         if (!ClampSettingsRange(min, max) || !ApplySettingsFovRange(min, max))
             return false;
@@ -1654,6 +1655,16 @@ namespace
         {
             Log(true, "Settings FOV range could not be written to config.ini");
             return false;
+        }
+
+        if (value > 0.0f)
+        {
+            value = value < min ? min : (value > max ? max : value);
+            if (!WriteConfigNumber(L"Value", value, changed))
+            {
+                Log(true, "Settings FOV %.1f could not be written to config.ini", value);
+                return false;
+            }
         }
 
         g_settingsRangeConfigured = true;
@@ -1776,16 +1787,18 @@ namespace
             *out = Fn();
     }
 
-    /// REDscript wrapper for `Bool SetSettingsFOVRange(Float min, Float max)`.
+    /// REDscript wrapper for `Bool SetSettingsFOVRange(Float min, Float max, opt Float value)`.
     void RS_SetSettingsFovRange(IScriptable *, CStackFrame *frame, bool *out, int64_t)
     {
         float min = 0.0f;
         float max = 0.0f;
+        float value = 0.0f;
         GetParameter(frame, &min);
         GetParameter(frame, &max);
+        GetParameter(frame, &value);
         frame->code++;
 
-        const bool ok = SetSettingsFovRange(min, max);
+        const bool ok = SetSettingsFovRange(min, max, value);
         if (out)
             *out = ok;
     }
@@ -1897,6 +1910,7 @@ namespace
                                                 &RS_SetSettingsFovRange, flags);
         sr->AddParam("Float", "min");
         sr->AddParam("Float", "max");
+        sr->AddParam("Float", "value", false, true);
         sr->SetReturnType("Bool");
         s_type.RegisterFunction(sr);
 

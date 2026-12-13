@@ -123,9 +123,11 @@ public native class FovControl extends IScriptable {
 	/// afterwards. The current value is not changed, even if it lies outside the new range.
 	/// \param min Lowest display FOV, clamped to 30 to 175.
 	/// \param max Highest display FOV, clamped to 30 to 175.
+	/// \param value FOV to keep as Value in config.ini, clamped to min and max. Leave it out to keep
+	///        Value as it is.
 	/// \return false if min is not below max after clamping, the settings are not available yet or
 	///         config.ini could not be written.
-	public static native func SetSettingsFOVRange(min: Float, max: Float) -> Bool
+	public static native func SetSettingsFOVRange(min: Float, max: Float, opt value: Float) -> Bool
 
 	/// Restore the range of the FOV slider from options.json and delete config.ini.
 	/// \return false if the settings are not available yet.
