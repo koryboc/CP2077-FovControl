@@ -239,6 +239,7 @@ The FOV slider in the Graphics settings only goes from 70 to 100, because that r
 ```julia
     public static native func SetSettingsFOVRange(min: Float, max: Float) -> Bool  // display FOV, clamped to 30 to 175
     public static native func ResetSettingsFOVRange() -> Bool                      // range from options.json
+    public static native func IsSettingsFOVRangeConfigured() -> Bool               // true while FOV Control manages the range
     public static native func GetSettingsFOVMin() -> Float                         // display FOV, -1 if not available yet
     public static native func GetSettingsFOVMax() -> Float                         // display FOV, -1 if not available yet
 ```
@@ -253,7 +254,7 @@ MinValue=70
 MaxValue=120
 ```
 
-The plugin applies the range as soon as the game runs, clamped the same way, and ignores it with a log line if `MinValue` is not below `MaxValue`. While a range is configured, every FOV you confirm in the Graphics settings is remembered as `Value` in the same section. `ResetSettingsFOVRange()` restores the range from `options.json` and deletes `config.ini` again.
+The plugin applies the range as soon as the game runs, clamped the same way, and ignores it with a log line if `MinValue` is not below `MaxValue`. While a range is configured, every FOV you confirm in the Graphics settings is remembered as `Value` in the same section. `ResetSettingsFOVRange()` restores the range from `options.json` and deletes `config.ini` again. `IsSettingsFOVRangeConfigured()` tells other mods whether FOV Control manages the range at the moment, so they can leave the slider alone.
 
 The remembered value is needed because the game drops a saved FOV outside the original range while it loads. On the next start the plugin puts `Value` back, clamped to `MinValue` and `MaxValue`, and confirms it, so the Graphics menu shows no pending change. If other settings are still waiting for confirmation at that moment, the FOV is left alone and the log says so. A FOV above the original maximum that was saved before the range was configured has to be set once more in the menu.
 

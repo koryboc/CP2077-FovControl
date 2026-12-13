@@ -131,6 +131,10 @@ public native class FovControl extends IScriptable {
 	/// \return false if the settings are not available yet.
 	public static native func ResetSettingsFOVRange() -> Bool
 
+	/// Tell whether FOV Control manages the slider range, from config.ini or SetSettingsFOVRange().
+	/// \return false without config.ini, with an unusable range in it or after ResetSettingsFOVRange().
+	public static native func IsSettingsFOVRangeConfigured() -> Bool
+
 	/// Get the lowest display FOV of the slider in the Graphics settings.
 	/// \return Display FOV, or -1 if the settings are not available yet.
 	public static native func GetSettingsFOVMin() -> Float

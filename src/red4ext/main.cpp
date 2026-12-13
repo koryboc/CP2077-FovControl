@@ -1679,6 +1679,13 @@ namespace
         return true;
     }
 
+    /// Tell whether a slider range from config.ini is in use.
+    /// \return true while a range from config.ini or SetSettingsFovRange is applied.
+    bool IsSettingsFovRangeConfigured()
+    {
+        return g_settingsRangeConfigured;
+    }
+
     /// Read one bound of the FOV slider in the Graphics settings.
     /// \param getter "GetMinValue" or "GetMaxValue".
     /// \return Display FOV, or -1 if the settings var is not available.
@@ -1894,6 +1901,7 @@ namespace
         s_type.RegisterFunction(sr);
 
         addBoolNoArgs("ResetSettingsFOVRange", &RS_BoolNoArgs<ResetSettingsFovRange>);
+        addBoolNoArgs("IsSettingsFOVRangeConfigured", &RS_BoolNoArgs<IsSettingsFovRangeConfigured>);
 
         auto *sm = CClassStaticFunction::Create(&s_type, "OnSettingsVarModified", "OnSettingsVarModified",
                                                 &RS_OnSettingsVarModified, flags);
