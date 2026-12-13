@@ -1297,8 +1297,8 @@ namespace
     constexpr size_t kConfigVarScanStart = 0x40;
     constexpr size_t kConfigVarScanEnd = 0x100;
 
-    // Accepted bounds for MinValue and MaxValue, in display FOV. Wider than anyone plays, but it keeps
-    // a typo in config.ini from turning the slider into something unusable.
+    // Accepted bounds for MinValue and MaxValue, in display FOV. Wider than anyone plays,
+    // but it keeps a typo in config.ini from turning the slider into something unusable.
     constexpr float kSettingsRangeLowest = 30.0f;
     constexpr float kSettingsRangeHighest = 175.0f;
     constexpr const wchar_t *kConfigSection = L"GraphicsSettingsFOV";
@@ -1486,20 +1486,28 @@ namespace
         return true;
     }
 
-    /// Write a number to the GraphicsSettingsFOV section of config.ini, creating the file if needed.
+    /// Write a number to the GraphicsSettingsFOV section of config.ini, creating
+    /// the file if needed. A value that is already there is not written again.
     /// \param key Key name.
     /// \param value Number to write.
-    /// \return true if it was written.
-    bool WriteConfigNumber(const wchar_t *key, float value)
+    /// \param changed Set to true if the file was actually written.
+    /// \return false if writing failed.
+    bool WriteConfigNumber(const wchar_t *key, float value, bool &changed)
     {
+        changed = false;
+        float current = 0.0f;
+        if (ReadConfigNumber(key, current) && current == value)
+            return true;
+
         const auto file = GetPluginFile(L"config.ini");
         wchar_t text[32] = {};
         std::swprintf(text, 32, L"%g", value);
-        return !file.empty() && WritePrivateProfileStringW(kConfigSection, key, text, file.c_str());
+        changed = !file.empty() && WritePrivateProfileStringW(kConfigSection, key, text, file.c_str());
+        return changed;
     }
 
-    /// Set the slider range in the settings var, without touching config.ini. The first change keeps
-    /// the original range from options.json for ResetSettingsFovRange.
+    /// Set the slider range in the settings var, without touching config.ini. The first
+    /// change keeps the original range from options.json for ResetSettingsFovRange.
     /// \param min Lowest display FOV.
     /// \param max Highest display FOV.
     /// \return false if the settings var is not available.
@@ -1518,6 +1526,9 @@ namespace
             g_settingsOriginalMax = range[1];
             g_hasSettingsOriginal = true;
         }
+
+        if (range[0] == min && range[1] == max)
+            return true;
 
         range[0] = min;
         range[1] = max;
@@ -1540,13 +1551,15 @@ namespace
             return false;
         }
 
-        if (!WriteConfigNumber(L"Value", value))
+        bool changed = false;
+        if (!WriteConfigNumber(L"Value", value, changed))
         {
             Log(true, "Settings FOV %.1f could not be written to config.ini", value);
             return false;
         }
 
-        Log(false, "Settings FOV %.1f remembered in config.ini", value);
+        if (changed)
+            Log(false, "Settings FOV %.1f remembered in config.ini", value);
         return true;
     }
 
@@ -1581,8 +1594,8 @@ namespace
         listener = new Handle<IScriptable>(created);
     }
 
-    /// Put the remembered FOV back into the settings var if the game dropped it for being outside the
-    /// original range. Called right after the range from config.ini is applied.
+    /// Put the remembered FOV back into the settings var if the game dropped it for being
+    /// outside the original range. Called right after the range from config.ini is applied.
     /// \param min Lowest display FOV of the configured range.
     /// \param max Highest display FOV of the configured range.
     void RestoreRememberedSettingsFov(float min, float max)
@@ -1625,8 +1638,8 @@ namespace
         Log(false, "Settings FOV %.1f restored from config.ini", saved);
     }
 
-    /// Change the range of the FOV slider in the Graphics settings and keep it in config.ini, which is
-    /// created if needed. From then on confirmed FOV changes are remembered there as well.
+    /// Change the range of the FOV slider in the Graphics settings and keep it in config.ini, which
+    /// is created if needed. From then on confirmed FOV changes are remembered there as well.
     /// \param min Lowest display FOV, clamped to 30 to 175.
     /// \param max Highest display FOV, clamped to 30 to 175.
     /// \return false if a value is NaN, min is not below max after clamping, the settings var is not
@@ -1636,7 +1649,8 @@ namespace
         if (!ClampSettingsRange(min, max) || !ApplySettingsFovRange(min, max))
             return false;
 
-        if (!WriteConfigNumber(L"MinValue", min) || !WriteConfigNumber(L"MaxValue", max))
+        bool changed = false;
+        if (!WriteConfigNumber(L"MinValue", min, changed) || !WriteConfigNumber(L"MaxValue", max, changed))
         {
             Log(true, "Settings FOV range could not be written to config.ini");
             return false;
@@ -1647,8 +1661,8 @@ namespace
         return true;
     }
 
-    /// Restore the range of the FOV slider from options.json and delete config.ini, so the plugin leaves
-    /// the slider alone from then on.
+    /// Restore the range of the FOV slider from options.json and delete
+    /// config.ini, so the plugin leaves the slider alone from then on.
     /// \return true if the original range is in place.
     bool ResetSettingsFovRange()
     {
@@ -1687,8 +1701,8 @@ namespace
         return GetSettingsFovBound("GetMaxValue");
     }
 
-    /// Apply the slider range from config.ini next to the DLL. Without a config.ini that holds both
-    /// MinValue and MaxValue, the plugin leaves the slider and its value alone.
+    /// Apply the slider range from config.ini next to the DLL. Without a config.ini that
+    /// holds both MinValue and MaxValue, the plugin leaves the slider and its value alone.
     /// \return true once there is nothing left to do, false while the settings var is not available yet.
     bool TryApplySettingsConfig()
     {
