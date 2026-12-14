@@ -121,8 +121,8 @@ public native class FovControl extends IScriptable {
 	/// Change the range of the FOV slider in the Graphics settings, in display FOV, and keep it in
 	/// config.ini next to the plugin. The game's own SetValue() and the slider accept the new range
 	/// afterwards. The current value is not changed, even if it lies outside the new range.
-	/// \param min Lowest display FOV, clamped to 30 to 175.
-	/// \param max Highest display FOV, clamped to 30 to 175.
+	/// \param min Lowest display FOV, clamped to 30 to 170.
+	/// \param max Highest display FOV, clamped to 30 to 170.
 	/// \param value FOV to keep as Value in config.ini, clamped to min and max. Leave it out to keep
 	///        Value as it is.
 	/// \return false if min is not below max after clamping, the settings are not available yet or

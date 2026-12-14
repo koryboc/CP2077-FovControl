@@ -1300,7 +1300,7 @@ namespace
     // Accepted bounds for MinValue and MaxValue, in display FOV. Wider than anyone plays,
     // but it keeps a typo in config.ini from turning the slider into something unusable.
     constexpr float kSettingsRangeLowest = 30.0f;
-    constexpr float kSettingsRangeHighest = 175.0f;
+    constexpr float kSettingsRangeHighest = 170.0f;
     constexpr const wchar_t *kConfigSection = L"GraphicsSettingsFOV";
 
     float g_settingsOriginalMin = 0.0f;
@@ -1640,8 +1640,8 @@ namespace
 
     /// Change the range of the FOV slider in the Graphics settings and keep it in config.ini, which
     /// is created if needed. From then on confirmed FOV changes are remembered there as well.
-    /// \param min Lowest display FOV, clamped to 30 to 175.
-    /// \param max Highest display FOV, clamped to 30 to 175.
+    /// \param min Lowest display FOV, clamped to 30 to 170.
+    /// \param max Highest display FOV, clamped to 30 to 170.
     /// \param value FOV to keep as Value in config.ini, clamped to min and max. 0 or NaN leaves Value alone.
     /// \return false if min or max is NaN, min is not below max after clamping, the settings var is not
     ///         available or config.ini could not be written.
@@ -1738,7 +1738,7 @@ namespace
         if (!ClampSettingsRange(min, max))
         {
             g_settingsConfigDone = true;
-            Log(true, "Settings FOV range in config.ini ignored, MinValue must stay below MaxValue within 30 to 175");
+            Log(true, "Settings FOV range in config.ini ignored, MinValue must stay below MaxValue within 30 to 170");
             return true;
         }
 
