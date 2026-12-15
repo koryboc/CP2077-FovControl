@@ -16,10 +16,10 @@ Works with the latest **RED4ext**. All native functions are exposed to **REDscri
 
 ## How it works
 
-The plugin installs four function hooks at load. All targets are located by unique instruction patterns in `.text`. If a pattern is not found exactly once, only the affected feature is disabled and the reason is logged (see [Logging](#logging)).
+The plugin installs four hooks at load. All targets are located by unique instruction patterns in `.text`. If a pattern is not found exactly once, only the affected feature is disabled and the reason is logged (see [Logging](#logging)).
 
-- The **FOV resolve hook** sits in the function where the engine, once per frame, blends all FOV inputs of a camera component (script `SetFOV`, camera update, scene overrides, transitions) into the effective FOV and pushes it to the renderer. While locked, the plugin writes the frozen value in place of the engine's result, inside the same call. The engine's value is never stored, so there is no frame with the wrong FOV and no race with the engine. This covers the player's **FPP** camera.
-- The **vehicle TPP camera** does not go through that function. It computes its FOV whenever something reads it, so the **TPP FOV getter hook** returns the locked value there instead.
+- The **FOV resolve hook** sits inside the camera update, where the engine, once per frame, blends all FOV inputs of a camera component (script `SetFOV`, camera update, scene overrides, transitions) into the effective FOV. The hook sits right where the engine stores that result and passes it on to the renderer. While locked, the plugin hands over the frozen value there instead, so the engine stores and renders it in place of its own result. The engine's value is never stored, so there is no frame with the wrong FOV and no race with the engine. This covers the player's **FPP** camera.
+- The **vehicle TPP camera** does not go through that code. It computes its FOV whenever something reads it, so the **TPP FOV getter hook** returns the locked value there instead.
 - The **FOV setter hook** and the **TPP FOV setter hook** clamp every `SetFOV()` value to the supported range. The vehicle TPP camera has its own setter, which is why it needs a second one.
 
 No executable code is patched apart from these four hooks.
@@ -365,7 +365,7 @@ Both variants set the internal engine FOV to `68.2379837` (display `100`) for th
 ## Requirements
 
 ### For users
-- [Cyberpunk 2077](https://www.gog.com/de/game/cyberpunk_2077) (version 2.5)
+- [Cyberpunk 2077](https://www.gog.com/de/game/cyberpunk_2077) (version 2.51)
 - [RED4ext](https://github.com/wopss/RED4ext) (loader)
 - [REDscript](https://github.com/jac3km4/redscript) (library)
 
@@ -511,6 +511,19 @@ The plugin writes to the RED4ext log, one file per game start at `<CP2077>\red4e
 - Major and minor follow the targeted game version. Game `2.5` becomes `2.50`, so it sorts correctly after `2.31`. The last number counts releases of this mod for that game version.
 - Targets the **latest** RED4ext loader/SDK and the current game build.
 - The hook targets are located by instruction patterns, so **major codegen changes** in a game update may require updating them.
+
+---
+
+## Older game versions
+
+Game updates move the code the hooks attach to, so a build only works with the game version it was made for. This branch targets the current game version. For game version 2.5, use the last commit that supported it, [`e9966bb`](https://github.com/Si13n7/CP2077-FovControl/tree/e9966bb6bc2c9d6155e461050f2dd6da1733ba57), together with the RED4ext SDK it pins.
+
+```sh
+git checkout e9966bb6bc2c9d6155e461050f2dd6da1733ba57
+git submodule update --init --recursive
+```
+
+Then build it as described under [Build (Developer)](#build-developer).
 
 ---
 

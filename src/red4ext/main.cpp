@@ -82,54 +82,63 @@ namespace
         float displayFov;
     };
 
-    // The engine runs this once per frame for each camera component. It blends SetFOV (+0x2C0),
-    // the camera update (+0x2BC), weights and the transition timer into the effective FOV at
-    // +0x410. It then copies that value to the render data at [+0x360]+0x40 and sets the dirty
-    // flag +0x40A. Every FOV source ends up here, and nothing else writes those fields. rcx
-    // holds the camera component. The wildcards cover a RIP-relative constant and a short jump
-    // distance, both of which can move between game builds.
+    // Once per frame the camera update blends SetFOV (+0x2C0), the update
+    // input (+0x2BC), its weights and the transition into the effective
+    // FOV. That blend is inlined and works on the camera's interface at
+    // +0x120, so every offset below is 0x120 less than in the component.
+    // The hook sits on the store to +0x410, where xmm4 holds the engine's
+    // result and rsi the component. Right after it, the code copies the
+    // value to the render data at [+0x360]+0x40 and sets the dirty flag
+    // +0x40A when it changed. The wildcards cover short jumps and a
+    // RIP-relative constant, both of which can move between game builds.
     constexpr const char *kFovResolvePattern =
-        "F3 0F 10 81 B8 02 00 00 "  // movss xmm0, [rcx+0x2B8]   weight of the camera update
-        "F3 0F 10 91 C0 02 00 00 "  // movss xmm2, [rcx+0x2C0]   SetFOV input
-        "F3 0F 10 1D ? ? ? ? "      // movss xmm3, [rip+?]       constant, presumably 1.0
-        "F3 0F 10 89 B4 02 00 00 "  // movss xmm1, [rcx+0x2B4]   second weight
-        "0F 28 E3 "                 // movaps xmm4, xmm3
-        "F3 0F 5C E0 "              // subss xmm4, xmm0          1 - weight
-        "F3 0F 59 81 BC 02 00 00 "  // mulss xmm0, [rcx+0x2BC]   weight * camera update input
-        "F3 0F 59 E2 "              // mulss xmm4, xmm2          (1 - weight) * SetFOV input
-        "F3 0F 58 E0 "              // addss xmm4, xmm0          blend of both inputs
-        "0F 28 C3 "                 // movaps xmm0, xmm3
+        "F3 0F 10 83 98 01 00 00 "  // movss xmm0, [rbx+0x198]   weight of the camera update
+        "0F 28 DC "                 // movaps xmm3, xmm4         constant 1.0
+        "F3 0F 10 93 A0 01 00 00 "  // movss xmm2, [rbx+0x1A0]   SetFOV input
+        "F3 0F 5C D8 "              // subss xmm3, xmm0          1 - weight
+        "F3 0F 59 83 9C 01 00 00 "  // mulss xmm0, [rbx+0x19C]   weight * camera update input
+        "F3 0F 10 8B 94 01 00 00 "  // movss xmm1, [rbx+0x194]   second weight
+        "F3 0F 59 DA "              // mulss xmm3, xmm2          (1 - weight) * SetFOV input
+        "F3 0F 58 D8 "              // addss xmm3, xmm0          blend of both inputs
+        "0F 28 C4 "                 // movaps xmm0, xmm4
         "F3 0F 5C C1 "              // subss xmm0, xmm1          1 - second weight
-        "F3 0F 59 E1 "              // mulss xmm4, xmm1          blend * second weight
+        "F3 0F 59 D9 "              // mulss xmm3, xmm1          blend * second weight
         "F3 0F 59 C2 "              // mulss xmm0, xmm2          (1 - second weight) * SetFOV input
-        "F3 0F 10 91 24 04 00 00 "  // movss xmm2, [rcx+0x424]   transition timer
-        "F3 0F 58 E0 "              // addss xmm4, xmm0          resolved FOV
-        "0F 57 C0 "                 // xorps xmm0, xmm0
-        "0F 2F D0 "                 // comiss xmm2, xmm0
-        "77 ? "                     // ja ?                      transition still running
-        "0F 28 DC "                 // movaps xmm3, xmm4
-        "F3 0F 11 99 10 04 00 00 "  // movss [rcx+0x410], xmm3   effective FOV
-        "48 8B 91 60 03 00 00";     // mov rdx, [rcx+0x360]      render data
+        "F3 0F 58 D8 "              // addss xmm3, xmm0          resolved FOV
+        "76 ? "                     // jbe ?                     no transition timer left
+        "F3 0F 10 8B 00 03 00 00 "  // movss xmm1, [rbx+0x300]   transition duration
+        "0F 2F CE "                 // comiss xmm1, xmm6
+        "76 ? "                     // jbe ?                     no transition
+        "0F 28 C1 "                 // movaps xmm0, xmm1
+        "F3 0F 5C C5 "              // subss xmm0, xmm5          duration - timer
+        "F3 0F 5E C1 "              // divss xmm0, xmm1          transition progress
+        "F3 0F 10 0D ? ? ? ? "      // movss xmm1, [rip+?]       constant 2.0
+        "F3 0F 5C C8 "              // subss xmm1, xmm0
+        "F3 0F 59 C8 "              // mulss xmm1, xmm0          eased progress
+        "F3 0F 5C E1 "              // subss xmm4, xmm1
+        "F3 0F 59 CB "              // mulss xmm1, xmm3
+        "F3 0F 59 A3 FC 02 00 00 "  // mulss xmm4, [rbx+0x2FC]   start FOV
+        "F3 0F 58 E1 "              // addss xmm4, xmm1          FOV during the transition
+        "EB ? "                     // jmp ?
+        "0F 28 E3 "                 // movaps xmm4, xmm3         FOV without transition
+        "F3 0F 11 A3 F0 02 00 00 "  // movss [rbx+0x2F0], xmm4   effective FOV, hooked here
+        "48 8B 8B 40 02 00 00 "     // mov rcx, [rbx+0x240]      render data
+        "0F 2E 61 40";              // ucomiss xmm4, [rcx+0x40]  render FOV
+
+    // Bytes from the pattern start to the hooked store of the effective FOV.
+    constexpr size_t kFovResolveHookOffset = 0x85;
 
     constexpr size_t kEffectiveFovOffset = 0x410;
 
-    // Inputs of the resolve above, read to recompute the engine's FOV while the lock replaces it.
-    // The camera update is the override scenes use, its share in the result is the product of both
-    // weights. Some scenes never fade it out again, so it stays until the next load or a reset.
-    // The transition blends from the start FOV to the resolved one over its duration.
+    // Weights of the camera update input that scenes use as an override, its share in the
+    // effective FOV is the product of both. Some scenes never fade it out again, so it stays until
+    // the next load or a reset.
     constexpr size_t kUpdateWeightOffset = 0x2B8;
     constexpr size_t kBlendWeightOffset = 0x2B4;
-    constexpr size_t kUpdateFovOffset = 0x2BC;
-    constexpr size_t kSetFovOffset = 0x2C0;
-    constexpr size_t kTransitionStartOffset = 0x41C;
-    constexpr size_t kTransitionDurationOffset = 0x420;
-    constexpr size_t kTransitionTimerOffset = 0x424;
     constexpr size_t kRenderDataOffset = 0x360;
-    constexpr size_t kRenderFovOffset = 0x40;
-    constexpr size_t kRenderDirtyOffset = 0x40A;
 
-    using FovResolve_t = void (*)(void *);
-    FovResolve_t g_fovResolveOriginal = nullptr;
+    // Trampoline that runs the displaced store and continues in the camera update.
+    void *g_fovResolveOriginal = nullptr;
     bool g_hooked = false;
 
     std::atomic<bool> g_locked = false;
@@ -273,14 +282,14 @@ namespace
     // every read instead of storing it at kEffectiveFovOffset, so the lock holds that camera here.
     constexpr const char *kTppGetFovPattern =
         "80 B9 18 03 00 00 00 "     // cmp byte [rcx+0x318], 0   blend mode flag
-        "75 29 "                    // jne ?                     blended path
-        "F3 0F 10 89 AC 02 00 00 "  // movss xmm1, [rcx+0x2AC]   weight
-        "F3 0F 10 05 ? ? ? ? "      // movss xmm0, [rip+?]       constant 1.0
+        "74 ? "                     // je ?                      preset path
+        "F3 0F 10 25 ? ? ? ? "      // movss xmm4, [rip+?]       constant 1.0
+        "F3 0F 10 89 B8 02 00 00 "  // movss xmm1, [rcx+0x2B8]   weight of the camera update
+        "0F 28 C4 "                 // movaps xmm0, xmm4
+        "F3 0F 10 99 C0 02 00 00 "  // movss xmm3, [rcx+0x2C0]   SetFOV input
         "F3 0F 5C C1 "              // subss xmm0, xmm1          1 - weight
-        "F3 0F 59 89 B0 02 00 00 "  // mulss xmm1, [rcx+0x2B0]   weight * preset FOV
-        "F3 0F 59 81 28 01 00 00 "  // mulss xmm0, [rcx+0x128]   (1 - weight) * FOV field
-        "F3 0F 58 C1 "              // addss xmm0, xmm1
-        "C3";                       // ret
+        "F3 0F 10 91 B4 02 00 00 "  // movss xmm2, [rcx+0x2B4]   second weight
+        "F3 0F 59 89 BC 02 00 00";  // mulss xmm1, [rcx+0x2BC]   weight * camera update input
 
     // Its setter is the tail of the base setter without saving the previous values. The
     // leading int3 padding keeps the pattern from also matching the end of the base setter.
@@ -411,8 +420,8 @@ namespace
         return obj && g_baseCameraClass && obj->GetType()->IsA(g_baseCameraClass);
     }
 
-    /// Check whether a script object is the player's FPP camera. The camera override fields are
-    /// only known for it, the vehicle TPP camera uses those offsets for other values.
+    /// Check whether a script object is the player's FPP camera. The camera override fields
+    /// are only known for it, the vehicle TPP camera uses those offsets for other values.
     /// \param obj Object passed from REDscript, may be null.
     /// \return true if obj is a gameFPPCameraComponent.
     bool IsFppCamera(IScriptable *obj)
@@ -581,40 +590,14 @@ namespace
         return FindCameraFov(g_requested, cam);
     }
 
-    /// Get the FOV the engine would show on a player camera right now if it were not locked. Unlike
-    /// GetRequestedFov this covers every input of the resolve, not only setter calls.
+    /// Get the FOV the engine would show on a player camera right now if it were not locked.
+    /// Unlike GetRequestedFov this covers every input of the resolve, not only setter calls.
     /// \param cam Camera component.
     /// \return Internal FOV, or -1 if unlocked, if cam is not a player camera or
     ///         if no frame has been drawn with that camera since the lock was taken.
     float GetSuppressedFov(IScriptable *cam)
     {
         return FindCameraFov(g_suppressed, cam);
-    }
-
-    /// Recompute what the engine's FOV resolve would produce, with reads only.
-    /// \param base Camera component.
-    /// \return Internal FOV.
-    float ComputeResolvedFov(const uint8_t *base)
-    {
-        const auto read = [base](size_t offset)
-        {
-            return *reinterpret_cast<const float *>(base + offset);
-        };
-
-        const float setFov = read(kSetFovOffset);
-        const float updateWeight = read(kUpdateWeightOffset);
-        const float blendWeight = read(kBlendWeightOffset);
-        const float blend = ((1.0f - updateWeight) * setFov + updateWeight * read(kUpdateFovOffset)) * blendWeight +
-                            (1.0f - blendWeight) * setFov;
-
-        const float timer = read(kTransitionTimerOffset);
-        const float duration = read(kTransitionDurationOffset);
-        if (!(timer > 0.0f) || !(duration > 0.0f))
-            return blend;
-
-        const float t = (duration - timer) / duration;
-        const float k = (2.0f - t) * t;
-        return (1.0f - k) * read(kTransitionStartOffset) + k * blend;
     }
 
     /// Get how much of the FPP camera's FOV comes from the camera override that scenes set.
@@ -631,8 +614,8 @@ namespace
                *reinterpret_cast<const float *>(base + kBlendWeightOffset);
     }
 
-    /// Drop the camera override by setting both of its weights to 0, which is the state a load
-    /// leaves behind. The next scene that sets an override works as usual.
+    /// Drop the camera override by setting both of its weights to 0, which is the state
+    /// a load leaves behind. The next scene that sets an override works as usual.
     /// \param cam Camera component.
     /// \return false if cam is not the FPP camera.
     bool ResetCameraOverride(IScriptable *cam)
@@ -647,29 +630,18 @@ namespace
         return true;
     }
 
-    /// Called through the register-preserving thunk in place of the engine's FOV resolve. While
-    /// locked, the engine's value is only recomputed for GetSuppressedFov and never stored in the
-    /// camera. The frozen value is written the same way the original tail does.
+    /// Called from the stub at the store of the effective FOV in the camera update. While locked,
+    /// the engine's value is kept for GetSuppressedFov and the frozen value is stored in its place.
     /// \param component Camera component whose FOV is resolved this frame.
-    extern "C" void FovResolveDetour(void *component)
+    /// \param fov FOV the engine resolved.
+    /// \return FOV the camera update stores and passes on to the render data.
+    extern "C" float FovResolveDetour(void *component, float fov)
     {
         if (!g_locked.load(std::memory_order_relaxed) || !component || !IsPlayerCamera(component))
-        {
-            g_fovResolveOriginal(component);
-            return;
-        }
+            return fov;
 
-        auto *base = static_cast<uint8_t *>(component);
-        StoreCameraFov(g_suppressed, component, ComputeResolvedFov(base));
-        const float fov = GetFrozenFov(*reinterpret_cast<float *>(base + kEffectiveFovOffset));
-        *reinterpret_cast<float *>(base + kEffectiveFovOffset) = fov;
-
-        auto *render = *reinterpret_cast<uint8_t **>(base + kRenderDataOffset);
-        if (render && *reinterpret_cast<float *>(render + kRenderFovOffset) != fov)
-        {
-            *reinterpret_cast<float *>(render + kRenderFovOffset) = fov;
-            base[kRenderDirtyOffset] = 1;
-        }
+        StoreCameraFov(g_suppressed, component, fov);
+        return GetFrozenFov(*reinterpret_cast<float *>(static_cast<uint8_t *>(component) + kEffectiveFovOffset));
     }
 
     /// Copy machine code into a new executable page.
@@ -694,33 +666,54 @@ namespace
         return mem;
     }
 
-    /// Build the small machine code stub that sits between the hook and FovResolveDetour. The caller of
-    /// the FOV resolve keeps using rcx afterwards without reloading it (whole-program optimization). The
-    /// original also leaves r8-r11 and xmm5 untouched, so the C++ detour must not clobber any of them.
+    /// Build the stub that the hook jumps to in the middle of the camera update. Every live register
+    /// of the surrounding function is kept, only xmm4 receives the FOV from FovResolveDetour. It then
+    /// returns into the trampoline, which runs the displaced store and continues the camera update.
     /// \return Executable stub, or nullptr if the memory could not be allocated or protected.
     void *CreateResolveThunk()
     {
         uint8_t code[] = {
+            0x50,                                     // push rax
             0x51,                                     // push rcx
+            0x52,                                     // push rdx
             0x41, 0x50,                               // push r8
             0x41, 0x51,                               // push r9
             0x41, 0x52,                               // push r10
             0x41, 0x53,                               // push r11
-            0x48, 0x83, 0xEC, 0x30,                   // sub rsp, 0x30
-            0xF3, 0x0F, 0x7F, 0x6C, 0x24, 0x20,       // movdqu [rsp+0x20], xmm5
+            0x9C,                                     // pushfq
+            0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00, // sub rsp, 0x80
+            0xF3, 0x0F, 0x7F, 0x44, 0x24, 0x20,       // movdqu [rsp+0x20], xmm0
+            0xF3, 0x0F, 0x7F, 0x4C, 0x24, 0x30,       // movdqu [rsp+0x30], xmm1
+            0xF3, 0x0F, 0x7F, 0x54, 0x24, 0x40,       // movdqu [rsp+0x40], xmm2
+            0xF3, 0x0F, 0x7F, 0x5C, 0x24, 0x50,       // movdqu [rsp+0x50], xmm3
+            0xF3, 0x0F, 0x7F, 0x6C, 0x24, 0x60,       // movdqu [rsp+0x60], xmm5
+            0x48, 0x8B, 0xCE,                         // mov rcx, rsi              camera component
+            0x0F, 0x28, 0xCC,                         // movaps xmm1, xmm4         resolved FOV
             0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,       // mov rax, FovResolveDetour
             0xFF, 0xD0,                               // call rax
-            0xF3, 0x0F, 0x6F, 0x6C, 0x24, 0x20,       // movdqu xmm5, [rsp+0x20]
-            0x48, 0x83, 0xC4, 0x30,                   // add rsp, 0x30
+            0x0F, 0x28, 0xE0,                         // movaps xmm4, xmm0
+            0xF3, 0x0F, 0x6F, 0x44, 0x24, 0x20,       // movdqu xmm0, [rsp+0x20]
+            0xF3, 0x0F, 0x6F, 0x4C, 0x24, 0x30,       // movdqu xmm1, [rsp+0x30]
+            0xF3, 0x0F, 0x6F, 0x54, 0x24, 0x40,       // movdqu xmm2, [rsp+0x40]
+            0xF3, 0x0F, 0x6F, 0x5C, 0x24, 0x50,       // movdqu xmm3, [rsp+0x50]
+            0xF3, 0x0F, 0x6F, 0x6C, 0x24, 0x60,       // movdqu xmm5, [rsp+0x60]
+            0x48, 0x81, 0xC4, 0x80, 0x00, 0x00, 0x00, // add rsp, 0x80
+            0x9D,                                     // popfq
             0x41, 0x5B,                               // pop r11
             0x41, 0x5A,                               // pop r10
             0x41, 0x59,                               // pop r9
             0x41, 0x58,                               // pop r8
+            0x5A,                                     // pop rdx
             0x59,                                     // pop rcx
-            0xC3};                                    // ret
+            0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,       // mov rax, &g_fovResolveOriginal
+            0x48, 0x8B, 0x00,                         // mov rax, [rax]
+            0x48, 0x87, 0x04, 0x24,                   // xchg [rsp], rax           restore rax, push target
+            0xC3};                                    // ret                       continue in the trampoline
 
-        const auto target = reinterpret_cast<uintptr_t>(&FovResolveDetour);
-        std::memcpy(code + 21, &target, sizeof(target));
+        const auto detour = reinterpret_cast<uintptr_t>(&FovResolveDetour);
+        const auto original = reinterpret_cast<uintptr_t>(&g_fovResolveOriginal);
+        std::memcpy(code + 57, &detour, sizeof(detour));
+        std::memcpy(code + 120, &original, sizeof(original));
         return MakeExecutable(code, sizeof(code));
     }
 
@@ -817,7 +810,8 @@ namespace
                                "FOV lock",
                                kFovResolvePattern,
                                CreateResolveThunk(),
-                               reinterpret_cast<void **>(&g_fovResolveOriginal)});
+                               &g_fovResolveOriginal,
+                               kFovResolveHookOffset});
 
         g_setFovHooked = AttachHook({"FOV setter",
                                      "SetFOV range clamp",
@@ -1180,7 +1174,7 @@ namespace
     /// \param out Destination for the bool result.
     /// \param a4 Unused ABI parameter.
     template <bool (*Fn)()>
-    void RS_BoolNoArgs(IScriptable *, CStackFrame *frame, bool *out, int64_t)
+    void RS_BoolNoArgs(IScriptable *, CStackFrame *frame, bool *out, const rtti::IType *)
     {
         frame->code++;
         if (out)
@@ -1190,7 +1184,7 @@ namespace
     /// REDscript wrapper for `Bool ForceFOV(ref<IScriptable> cam, Float fov, opt id: String)`
     /// and its display variant.
     template <bool (*Fn)(IScriptable *, float, const std::string &)>
-    void RS_ForceFov(IScriptable *, CStackFrame *frame, bool *out, int64_t)
+    void RS_ForceFov(IScriptable *, CStackFrame *frame, bool *out, const rtti::IType *)
     {
         Handle<IScriptable> cam;
         float fov = 0.0f;
@@ -1206,7 +1200,7 @@ namespace
     }
 
     /// REDscript wrapper for `Bool SetDisplayFOV(ref<IScriptable> cam, Float displayFov)`.
-    void RS_SetDisplayFov(IScriptable *, CStackFrame *frame, bool *out, int64_t)
+    void RS_SetDisplayFov(IScriptable *, CStackFrame *frame, bool *out, const rtti::IType *)
     {
         Handle<IScriptable> cam;
         float fov = 0.0f;
@@ -1221,7 +1215,7 @@ namespace
 
     /// REDscript wrapper for `Float Name(ref<IScriptable> cam)` getters.
     template <float (*Fn)(IScriptable *)>
-    void RS_FloatCam(IScriptable *, CStackFrame *frame, float *out, int64_t)
+    void RS_FloatCam(IScriptable *, CStackFrame *frame, float *out, const rtti::IType *)
     {
         Handle<IScriptable> cam;
         GetParameter(frame, &cam);
@@ -1234,7 +1228,7 @@ namespace
 
     /// REDscript wrapper for `Bool Name(ref<IScriptable> cam)` functions.
     template <bool (*Fn)(IScriptable *)>
-    void RS_BoolCam(IScriptable *, CStackFrame *frame, bool *out, int64_t)
+    void RS_BoolCam(IScriptable *, CStackFrame *frame, bool *out, const rtti::IType *)
     {
         Handle<IScriptable> cam;
         GetParameter(frame, &cam);
@@ -1247,7 +1241,7 @@ namespace
 
     /// REDscript wrapper for lock functions that take an optional owner ID.
     template <bool (*Fn)(const std::string &)>
-    void RS_BoolOwner(IScriptable *, CStackFrame *frame, bool *out, int64_t)
+    void RS_BoolOwner(IScriptable *, CStackFrame *frame, bool *out, const rtti::IType *)
     {
         CString id;
         GetParameter(frame, &id);
@@ -1259,7 +1253,7 @@ namespace
     }
 
     /// REDscript wrapper for `array<String> GetLockOwners()`.
-    void RS_GetLockOwners(IScriptable *, CStackFrame *frame, DynArray<CString> *out, int64_t)
+    void RS_GetLockOwners(IScriptable *, CStackFrame *frame, DynArray<CString> *out, const rtti::IType *)
     {
         frame->code++;
         if (!out)
@@ -1278,7 +1272,7 @@ namespace
     /// REDscript wrapper for `Float ConvertFormat(Float value, Bool inverse)`.
     /// \param frame Reads value and inverse, then advances by one instruction.
     /// \param out Destination for the converted value.
-    void RS_ConvertFormat(IScriptable *, CStackFrame *frame, float *out, int64_t)
+    void RS_ConvertFormat(IScriptable *, CStackFrame *frame, float *out, const rtti::IType *)
     {
         float value = 0.0f;
         bool inverse = false;
@@ -1765,7 +1759,7 @@ namespace
 
     /// REDscript wrapper for `Bool OnSettingsVarModified(CName varName, Int32 reason)`, called by
     /// FovControlSettingsListener for every change in /graphics/basic. Reason 0 is Accepted.
-    void RS_OnSettingsVarModified(IScriptable *, CStackFrame *frame, bool *out, int64_t)
+    void RS_OnSettingsVarModified(IScriptable *, CStackFrame *frame, bool *out, const rtti::IType *)
     {
         CName varName;
         int32_t reason = -1;
@@ -1780,7 +1774,7 @@ namespace
 
     /// REDscript wrapper for static Float() functions without parameters.
     template <float (*Fn)()>
-    void RS_FloatNoArgs(IScriptable *, CStackFrame *frame, float *out, int64_t)
+    void RS_FloatNoArgs(IScriptable *, CStackFrame *frame, float *out, const rtti::IType *)
     {
         frame->code++;
         if (out)
@@ -1788,7 +1782,7 @@ namespace
     }
 
     /// REDscript wrapper for `Bool SetSettingsFOVRange(Float min, Float max, opt Float value)`.
-    void RS_SetSettingsFovRange(IScriptable *, CStackFrame *frame, bool *out, int64_t)
+    void RS_SetSettingsFovRange(IScriptable *, CStackFrame *frame, bool *out, const rtti::IType *)
     {
         float min = 0.0f;
         float max = 0.0f;
@@ -1804,7 +1798,7 @@ namespace
     }
 
     /// REDscript wrapper for `String Version()`.
-    void RS_Version(IScriptable*, CStackFrame* frame, CString* out, int64_t)
+    void RS_Version(IScriptable*, CStackFrame* frame, CString* out, const rtti::IType *)
     {
         frame->code++;
         if (out)
@@ -1961,7 +1955,9 @@ RED4EXT_C_EXPORT void RED4EXT_CALL Query(RED4ext::v1::PluginInfo *info)
     info->name = L"FovControl";
     info->author = L"koryboc";
     info->version = RED4EXT_V1_SEMVER(FOVCONTROL_VERSION_MAJOR, FOVCONTROL_VERSION_MINOR, FOVCONTROL_VERSION_PATCH);
-    info->runtime = RED4EXT_V1_RUNTIME_VERSION_LATEST;
+    // Every hook target is found by pattern, so the plugin does not depend on one game build. RED4ext
+    // would refuse to load it on any patch other than the one named here.
+    info->runtime = RED4EXT_V1_RUNTIME_VERSION_INDEPENDENT;
     info->sdk = RED4EXT_V1_SDK_VERSION_CURRENT;
 }
 
