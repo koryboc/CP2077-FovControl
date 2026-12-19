@@ -389,22 +389,53 @@ namespace
 
     CClass *g_fppCameraClass = nullptr;
     CClass *g_tppCameraClass = nullptr;
+    CClass *g_plainCameraClass = nullptr;
 
-    /// Check whether a camera component belongs to the player, either the FPP camera
-    /// or the vehicle TPP camera. The RTTI classes are looked up on the first call.
+    // Braindance state, reported by FovControlBraindanceSystem whenever the Braindance blackboard
+    // changes. During playback the game renders from a plain gameCameraComponent that computes its
+    // FOV on every read like the vehicle TPP camera, so the TPP getter hook picks it up there.
+    std::atomic<bool> g_braindanceActive = false;
+    std::atomic<bool> g_braindancePlayback = false;
+    std::atomic<void *> g_braindanceCamera = nullptr;
+
+    /// Look up the camera classes the plugin tells apart, once.
+    void LoadCameraClasses()
+    {
+        if (g_fppCameraClass || g_tppCameraClass)
+            return;
+
+        auto *rtti = CRTTISystem::Get();
+        g_fppCameraClass = rtti->GetClass("gameFPPCameraComponent");
+        g_tppCameraClass = rtti->GetClass("vehicleTPPCameraComponent");
+        g_plainCameraClass = rtti->GetClass("gameCameraComponent");
+    }
+
+    /// Check whether a camera component belongs to the player, either the FPP camera,
+    /// the vehicle TPP camera or the camera a braindance plays back through.
     /// \param component Camera component to check.
     /// \return true for player cameras, false for all other cameras.
     bool IsPlayerCamera(void *component)
     {
-        if (!g_fppCameraClass && !g_tppCameraClass)
-        {
-            auto *rtti = CRTTISystem::Get();
-            g_fppCameraClass = rtti->GetClass("gameFPPCameraComponent");
-            g_tppCameraClass = rtti->GetClass("vehicleTPPCameraComponent");
-        }
+        LoadCameraClasses();
+        if (g_braindancePlayback.load(std::memory_order_relaxed) &&
+            component == g_braindanceCamera.load(std::memory_order_relaxed))
+            return true;
 
         auto *type = static_cast<IScriptable *>(component)->GetType();
         return (g_fppCameraClass && type->IsA(g_fppCameraClass)) || (g_tppCameraClass && type->IsA(g_tppCameraClass));
+    }
+
+    /// Remember the camera a braindance plays back through. While playback runs,
+    /// the plain gameCameraComponent the TPP getter hook reads is that camera.
+    /// \param component Camera component whose FOV is read.
+    void TrackBraindanceCamera(void *component)
+    {
+        if (!g_braindancePlayback.load(std::memory_order_relaxed) || !component)
+            return;
+
+        LoadCameraClasses();
+        if (g_plainCameraClass && static_cast<IScriptable *>(component)->GetType() == g_plainCameraClass)
+            g_braindanceCamera.store(component, std::memory_order_relaxed);
     }
 
     CClass *g_baseCameraClass = nullptr;
@@ -574,6 +605,7 @@ namespace
     extern "C" float TppGetFovDetour(void *component)
     {
         const float fov = g_tppGetFovOriginal(component);
+        TrackBraindanceCamera(component);
         if (!g_locked.load(std::memory_order_relaxed) || !component || !IsPlayerCamera(component))
             return fov;
 
@@ -1797,6 +1829,49 @@ namespace
             *out = ok;
     }
 
+    /// REDscript wrapper for `OnBraindanceStateChanged(Bool active, Bool firstPerson)`, called by
+    /// FovControlBraindanceSystem whenever the Braindance blackboard changes.
+    void RS_OnBraindanceStateChanged(IScriptable *, CStackFrame *frame, void *, const rtti::IType *)
+    {
+        bool active = false;
+        bool firstPerson = false;
+        GetParameter(frame, &active);
+        GetParameter(frame, &firstPerson);
+        frame->code++;
+
+        const bool playback = active && firstPerson;
+        if (g_braindanceActive.exchange(active) != active || g_braindancePlayback.exchange(playback) != playback)
+            Log(false, "Braindance %s", !active ? "ended" : (playback ? "playback" : "editing"));
+
+        if (!playback)
+            g_braindanceCamera.store(nullptr, std::memory_order_relaxed);
+    }
+
+    /// Tell whether a braindance runs, in playback or in the editing mode.
+    bool IsBraindanceActive()
+    {
+        return g_braindanceActive.load(std::memory_order_relaxed);
+    }
+
+    /// REDscript wrapper for `ref<CameraComponent> GetBraindanceCamera()`. Returns the camera a
+    /// braindance plays back through, or null outside playback. The handle comes from the
+    /// component's own weak reference, so the game keeps owning it.
+    void RS_GetBraindanceCamera(IScriptable *, CStackFrame *frame, Handle<IScriptable> *out, const rtti::IType *)
+    {
+        frame->code++;
+        if (!out)
+            return;
+
+        auto *component = static_cast<IScriptable *>(g_braindanceCamera.load(std::memory_order_relaxed));
+        if (!g_braindancePlayback.load(std::memory_order_relaxed) || !component)
+            return;
+
+        // The component is an IScriptable, so its weak self reference can be read as one.
+        const Handle<IScriptable> strong(reinterpret_cast<const WeakHandle<IScriptable> &>(component->ref));
+        if (strong)
+            *out = strong;
+    }
+
     /// REDscript wrapper for `String Version()`.
     void RS_Version(IScriptable*, CStackFrame* frame, CString* out, const rtti::IType *)
     {
@@ -1899,6 +1974,19 @@ namespace
         auto* fv = CClassStaticFunction::Create(&s_type, "Version", "Version", &RS_Version, flags);
         fv->SetReturnType("String");
         s_type.RegisterFunction(fv);
+
+        addBoolNoArgs("IsBraindanceActive", &RS_BoolNoArgs<IsBraindanceActive>);
+
+        auto *bs = CClassStaticFunction::Create(&s_type, "OnBraindanceStateChanged", "OnBraindanceStateChanged",
+                                                &RS_OnBraindanceStateChanged, flags);
+        bs->AddParam("Bool", "active");
+        bs->AddParam("Bool", "firstPerson");
+        s_type.RegisterFunction(bs);
+
+        auto *bc = CClassStaticFunction::Create(&s_type, "GetBraindanceCamera", "GetBraindanceCamera",
+                                                &RS_GetBraindanceCamera, flags);
+        bc->SetReturnType("handle:gameCameraComponent");
+        s_type.RegisterFunction(bc);
 
         auto *sr = CClassStaticFunction::Create(&s_type, "SetSettingsFOVRange", "SetSettingsFOVRange",
                                                 &RS_SetSettingsFovRange, flags);

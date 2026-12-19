@@ -2,7 +2,7 @@
 
 Native **RED4ext** plugin for **Cyberpunk 2077** that provides:
 
-- A **FOV lock** for the player's cameras that blocks every FOV change by the game (scenes, settings, `SetFOV()`), without side effects on other cameras. Several mods can hold the lock at once, each under its own ID.
+- A **FOV lock** for the player's cameras, braindances included, that blocks every FOV change by the game (scenes, settings, `SetFOV()`), without side effects on other cameras. Several mods can hold the lock at once, each under its own ID.
 - **`ForceFOV`** to apply your own FOV immediately, even inside scenes and while the FOV is locked, without giving control back to the game (see [ForceFOV](#2-forcefov)).
 - A **camera override reset** that ends a scene FOV the game forgot to release, without reloading the save.
 - A **safe FOV range** that clamps `SetFOV()` values outside the renderable range instead of letting them break the image.
@@ -19,7 +19,7 @@ Works with the latest **RED4ext**. All native functions are exposed to **REDscri
 The plugin installs four hooks at load. All targets are located by unique instruction patterns in `.text`. If a pattern is not found exactly once, only the affected feature is disabled and the reason is logged (see [Logging](#logging)).
 
 - The **FOV resolve hook** sits inside the camera update, where the engine, once per frame, blends all FOV inputs of a camera component (script `SetFOV`, camera update, scene overrides, transitions) into the effective FOV. The hook sits right where the engine stores that result and passes it on to the renderer. While locked, the plugin hands over the frozen value there instead, so the engine stores and renders it in place of its own result. The engine's value is never stored, so there is no frame with the wrong FOV and no race with the engine. This covers the player's **FPP** camera.
-- The **vehicle TPP camera** does not go through that code. It computes its FOV whenever something reads it, so the **TPP FOV getter hook** returns the locked value there instead.
+- The **vehicle TPP camera** does not go through that code. It computes its FOV whenever something reads it, so the **TPP FOV getter hook** returns the locked value there instead. The camera a braindance plays back through works the same way and is held by the same hook.
 - The **FOV setter hook** and the **TPP FOV setter hook** clamp every `SetFOV()` value to the supported range. The vehicle TPP camera has its own setter, which is why it needs a second one.
 
 No executable code is patched apart from these four hooks.
@@ -29,7 +29,7 @@ No executable code is patched apart from these four hooks.
 ## Features
 
 ### 1) FOV lock
-While locked, the effective FOV of the player's FPP and vehicle TPP cameras stays at the value the active camera had when the lock was taken. Both cameras share this one value. If you lock in FPP at 120 and get into a car, the vehicle camera shows 120 as well, and if you lock inside the car at 110 and get out, FPP stays at 110. Every FOV change in the meantime is ignored, whether it comes from scenes, settings or `SetFOV()` from scripts. Other cameras (holocalls, scene cameras, lighting views) are unaffected. Once the lock is released, the engine takes over again and each camera returns to its own FOV.
+While locked, the effective FOV of the player's FPP and vehicle TPP cameras and of the braindance camera stays at the value the active camera had when the lock was taken. All of them share this one value. If you lock in FPP at 120 and get into a car, the vehicle camera shows 120 as well, and if you lock inside the car at 110 and get out, FPP stays at 110. Every FOV change in the meantime is ignored, whether it comes from scenes, settings or `SetFOV()` from scripts. Other cameras (holocalls, scene cameras, lighting views) are unaffected. Once the lock is released, the engine takes over again and each camera returns to its own FOV.
 
 ```julia
 public native class FovControl extends IScriptable {
@@ -38,6 +38,7 @@ public native class FovControl extends IScriptable {
     public static native func Unlock(opt id: String) -> Bool
     public static native func ToggleLock(opt id: String) -> Bool
     public static native func GetLockOwners() -> array<String>
+    public static native func IsBraindanceActive() -> Bool
 ```
 
 #### Owner IDs
@@ -64,6 +65,7 @@ public class FovControlOwner extends IScriptable {
     public func ToggleLock() -> Bool
     public func FPP() -> ref<FovControlCamera>                              // player FPP camera
     public func TPP() -> ref<FovControlCamera>                              // vehicle TPP camera, needs Codeware
+    public func BD() -> ref<FovControlCamera>                               // braindance camera
     public func Camera(comp: ref<CameraComponent>) -> ref<FovControlCamera> // any camera component
 }
 
@@ -89,7 +91,9 @@ public class FovControlCamera extends IScriptable {
 }
 ```
 
-`FPP()` and `TPP()` look up the player's camera on every call, so a stored camera object keeps working after a save is loaded. Without a camera, the getters return `-1` and the other methods `false`.
+`FPP()`, `TPP()` and `BD()` look up their camera on every call, so a stored camera object keeps working after a save is loaded. Without a camera, the getters return `-1` and the other methods `false`.
+
+During braindance playback the game renders from a camera that `FPP()` does not cover. `BD()` returns that camera during playback and the free camera in the editing mode. Outside a braindance it has no camera, and `IsBraindanceActive()` tells whether one runs.
 
 The static functions and the `CameraComponent` helpers still take the ID as an optional last argument, e.g. `FovControl.Lock("OtherMod")` or `cam.ForceDisplayFOV(100.0, "OtherMod")`. Use that for single calls under a different ID, for example in a compatibility patch that has to release the lock of a mod that conflicts with yours.
 
@@ -478,6 +482,7 @@ The plugin writes to the RED4ext log, one file per game start at `<CP2077>\red4e
 - `TPP FOV setter hooked at exe+0x...` means the range clamp also covers the vehicle TPP camera.
 - `Lock taken by MyMod (owners: MyMod)` and `Lock released by MyMod (owners: none)` are written for every owner change and list who holds the lock afterwards.
 - `Lock captured active camera FOV ...` shows the internal FOV the lock holds after it was turned on.
+- `Braindance playback`, `Braindance editing` and `Braindance ended` follow the braindance state the lock and `BD()` go by.
 - `Settings FOV range set to 70.0 - 120.0` shows the slider range after `config.ini` or `SetSettingsFOVRange()` changed it. Without a range in `config.ini` there is no such line, which is the default.
 - `Settings FOV range in config.ini ignored` means `MinValue` is not below `MaxValue` once both are clamped to `30` to `170`.
 - `Settings FOV 115.0 remembered in config.ini` is written whenever a FOV is confirmed in the Graphics settings while a range is configured.

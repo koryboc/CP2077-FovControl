@@ -151,6 +151,20 @@ public native class FovControl extends IScriptable {
 	/// \return true if a confirmed FOV was remembered in config.ini.
 	public static native func OnSettingsVarModified(varName: CName, reason: Int32) -> Bool
 
+	/// Tell whether a braindance runs, in playback or in the editing mode.
+	/// \return true during a braindance.
+	public static native func IsBraindanceActive() -> Bool
+
+	/// Get the camera a braindance plays back through. In the editing mode the free camera is the
+	/// player's FPP camera instead, which FovControlOwner.BD() returns in that case.
+	/// \return The playback camera, or null outside braindance playback.
+	public static native func GetBraindanceCamera() -> ref<CameraComponent>
+
+	/// Internal, called by FovControlBraindanceSystem whenever the Braindance blackboard changes.
+	/// \param active Whether a braindance runs.
+	/// \param firstPerson Whether it plays back in first person.
+	public static native func OnBraindanceStateChanged(active: Bool, firstPerson: Bool)
+
 	/// Get the plugin version.
 	/// \return Version string, e.g. "2.50.1".
 	public static native func Version() -> String
@@ -206,15 +220,20 @@ public class FovControlOwner extends IScriptable {
 	/// \return Camera object that uses this handle's ID.
 	public func TPP() -> ref<FovControlCamera> = FovControlCamera.Create(this.m_id, 2, null);
 
+	/// Get the camera of a running braindance, looked up on every call. During playback this is the
+	/// recording's camera, in the editing mode the free camera.
+	/// \return Camera object that uses this handle's ID.
+	public func BD() -> ref<FovControlCamera> = FovControlCamera.Create(this.m_id, 3, null);
+
 	/// Wrap any camera component.
 	/// \param comp Camera component.
 	/// \return Camera object that uses this handle's ID.
 	public func Camera(comp: ref<CameraComponent>) -> ref<FovControlCamera> = FovControlCamera.Create(this.m_id, 0, comp);
 }
 
-/// Camera bound to an owner ID, created by FovControlOwner.FPP(), TPP() or Camera(). Every method
-/// calls the FovControl native of the same name with the camera and the ID. Without a camera, the
-/// getters return -1 and the other methods return false.
+/// Camera bound to an owner ID, created by FovControlOwner.FPP(), TPP(), BD() or Camera().
+/// Every method calls the FovControl native of the same name with the camera and the ID.
+/// Without a camera, the getters return -1 and the other methods return false.
 public class FovControlCamera extends IScriptable {
 	private let m_id: String;
 	private let m_kind: Int32;
@@ -222,7 +241,8 @@ public class FovControlCamera extends IScriptable {
 
 	/// Create a camera object.
 	/// \param id Owner ID.
-	/// \param kind 0 for a fixed component, 1 for the player's FPP camera, 2 for the vehicle TPP camera.
+	/// \param kind 0 for a fixed component, 1 for the player's FPP camera, 2 for the vehicle TPP camera,
+	///        3 for the braindance camera.
 	/// \param comp Fixed component, only used with kind 0.
 	/// \return New camera object.
 	public static func Create(id: String, kind: Int32, comp: ref<CameraComponent>) -> ref<FovControlCamera> {
@@ -247,6 +267,14 @@ public class FovControlCamera extends IScriptable {
 
 		if this.m_kind == 1 {
 			return player.GetFPPCameraComponent();
+		}
+
+		if this.m_kind == 3 {
+			if !FovControl.IsBraindanceActive() {
+				return null;
+			}
+			let playback = FovControl.GetBraindanceCamera();
+			return IsDefined(playback) ? playback : player.GetFPPCameraComponent();
 		}
 
 		return FovControlFindTPPCamera(player);
@@ -332,6 +360,40 @@ public class FovControlCamera extends IScriptable {
 public class FovControlSettingsListener extends ConfigVarListener {
 	protected cb func OnVarModified(groupPath: CName, varName: CName, varType: ConfigVarType, reason: ConfigChangeReason) {
 		FovControl.OnSettingsVarModified(varName, EnumInt(reason));
+	}
+}
+
+/// Reports the braindance state from the Braindance blackboard to the plugin, so the lock and
+/// FovControlOwner.BD() know when the recording's camera is the one on screen. Not meant for mods.
+public class FovControlBraindanceSystem extends ScriptableSystem {
+	private let m_activeListener: ref<CallbackHandle>;
+	private let m_firstPersonListener: ref<CallbackHandle>;
+
+	private func OnAttach() -> Void {
+		let def = GetAllBlackboardDefs().Braindance;
+		let board = GameInstance.GetBlackboardSystem(this.GetGameInstance()).Get(def);
+		this.m_activeListener = board.RegisterListenerBool(def.IsActive, this, n"OnStateChanged");
+		this.m_firstPersonListener = board.RegisterListenerBool(def.IsFPP, this, n"OnStateChanged");
+		this.Report();
+	}
+
+	private func OnDetach() -> Void {
+		let def = GetAllBlackboardDefs().Braindance;
+		let board = GameInstance.GetBlackboardSystem(this.GetGameInstance()).Get(def);
+		board.UnregisterListenerBool(def.IsActive, this.m_activeListener);
+		board.UnregisterListenerBool(def.IsFPP, this.m_firstPersonListener);
+		FovControl.OnBraindanceStateChanged(false, false);
+	}
+
+	protected cb func OnStateChanged(value: Bool) -> Bool {
+		this.Report();
+	}
+
+	/// Pass the current state of both blackboard values to the plugin.
+	private func Report() -> Void {
+		let def = GetAllBlackboardDefs().Braindance;
+		let board = GameInstance.GetBlackboardSystem(this.GetGameInstance()).Get(def);
+		FovControl.OnBraindanceStateChanged(board.GetBool(def.IsActive), board.GetBool(def.IsFPP));
 	}
 }
 
