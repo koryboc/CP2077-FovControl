@@ -160,6 +160,10 @@ public native class FovControl extends IScriptable {
 	/// \return The playback camera, or null outside braindance playback.
 	public static native func GetBraindanceCamera() -> ref<CameraComponent>
 
+	/// Get the player's vehicle TPP camera. It is known once the game has used it in a vehicle.
+	/// \return The vehicle TPP camera, or null before that.
+	public static native func GetVehicleCamera() -> ref<vehicleTPPCameraComponent>
+
 	/// Internal, called by FovControlBraindanceSystem whenever the Braindance blackboard changes.
 	/// \param active Whether a braindance runs.
 	/// \param firstPerson Whether it plays back in first person.
@@ -216,7 +220,8 @@ public class FovControlOwner extends IScriptable {
 	/// \return Camera object that uses this handle's ID.
 	public func FPP() -> ref<FovControlCamera> = FovControlCamera.Create(this.m_id, 1, null);
 
-	/// Get the player's vehicle TPP camera, looked up on every call. It is only found with Codeware.
+	/// Get the player's vehicle TPP camera, looked up on every call. It is found once the game has
+	/// used it in a vehicle.
 	/// \return Camera object that uses this handle's ID.
 	public func TPP() -> ref<FovControlCamera> = FovControlCamera.Create(this.m_id, 2, null);
 
@@ -277,7 +282,7 @@ public class FovControlCamera extends IScriptable {
 			return IsDefined(playback) ? playback : player.GetFPPCameraComponent();
 		}
 
-		return FovControlFindTPPCamera(player);
+		return FovControl.GetVehicleCamera();
 	}
 
 	/// Get the owner ID this camera uses.
@@ -397,16 +402,6 @@ public class FovControlBraindanceSystem extends ScriptableSystem {
 	}
 }
 
-/// Find the player's vehicle TPP camera for FovControlCamera.
-/// \param player Player puppet.
-/// \return The vehicle TPP camera, or null.
-@if(ModuleExists("Codeware"))
-public func FovControlFindTPPCamera(player: ref<PlayerPuppet>) -> ref<CameraComponent> = player.GetTPPCameraComponent();
-
-/// Without Codeware the player's components cannot be enumerated, so there is no TPP camera.
-@if(!ModuleExists("Codeware"))
-public func FovControlFindTPPCamera(player: ref<PlayerPuppet>) -> ref<CameraComponent> = null;
-
 /// Same as FovControl.GetDisplayFOV(this).
 @addMethod(CameraComponent)
 public func GetDisplayFOV() -> Float = FovControl.GetDisplayFOV(this);
@@ -457,44 +452,16 @@ public func GetCameraOverrideWeight() -> Float = FovControl.GetCameraOverrideWei
 @addMethod(CameraComponent)
 public func ResetCameraOverride() -> Bool = FovControl.ResetCameraOverride(this);
 
-/// Cached vehicle TPP camera of the player, filled by GetTPPCameraComponent().
-@if(ModuleExists("Codeware"))
-@addField(PlayerPuppet)
-private let m_tppCamComp: wref<vehicleTPPCameraComponent>;
-
 /// Find the player's vehicle TPP camera, the counterpart to GetFPPCameraComponent().
-/// Needs Codeware to enumerate the player's components.
-/// \return The vehicle TPP camera, or null if the player has none.
-@if(ModuleExists("Codeware"))
+/// \return The vehicle TPP camera, or null until the game has used it in a vehicle.
 @addMethod(PlayerPuppet)
-public func GetTPPCameraComponent() -> wref<vehicleTPPCameraComponent>
-{
-	if IsDefined(this.m_tppCamComp) {
-		return this.m_tppCamComp;
-	}
-	let comps = this.GetComponents();
-	for comp in comps {
-		let tpp = comp as vehicleTPPCameraComponent;
-		if IsDefined(tpp) {
-			this.m_tppCamComp = tpp;
-			return tpp;
-		}
-	}
-	return null;
-}
+public func GetTPPCameraComponent() -> wref<vehicleTPPCameraComponent> = FovControl.GetVehicleCamera();
 
-/// Get the vehicle TPP camera from a vehicle. The camera belongs to the player,
-/// so this is the same as GetPlayer().GetTPPCameraComponent(). Needs Codeware.
-/// \return The vehicle TPP camera, or null if there is no player.
-@if(ModuleExists("Codeware"))
+/// Get the vehicle TPP camera from a vehicle. The camera belongs to the player, so this is the
+/// same as GetPlayer().GetTPPCameraComponent().
+/// \return The vehicle TPP camera, or null until the game has used it in a vehicle.
 @addMethod(VehicleComponent)
-public func GetCameraComponent() -> wref<vehicleTPPCameraComponent> {
-	let player = GetPlayer(this.GetVehicle().GetGame());
-	if !IsDefined(player) {
-		return null;
-	}
-	return player.GetTPPCameraComponent();
-}
+public func GetCameraComponent() -> wref<vehicleTPPCameraComponent> = FovControl.GetVehicleCamera();
 
 /// Delay callback that drives FovControlScheduler.
 /// The scheduler reference is cleared when it stops.

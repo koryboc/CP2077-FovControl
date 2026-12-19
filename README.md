@@ -64,7 +64,7 @@ public class FovControlOwner extends IScriptable {
     public func Unlock() -> Bool
     public func ToggleLock() -> Bool
     public func FPP() -> ref<FovControlCamera>                              // player FPP camera
-    public func TPP() -> ref<FovControlCamera>                              // vehicle TPP camera, needs Codeware
+    public func TPP() -> ref<FovControlCamera>                              // vehicle TPP camera
     public func BD() -> ref<FovControlCamera>                               // braindance camera
     public func Camera(comp: ref<CameraComponent>) -> ref<FovControlCamera> // any camera component
 }
@@ -165,7 +165,7 @@ fov:Lock()
 cam:ForceDisplayFOV(100)
 ```
 
-For the vehicle TPP camera use `fov.TPP()`, which needs Codeware (see [Codeware integration](#optional-codeware-integration)). Both cameras share the locked value, so a `ForceFOV()` on one of them while locked applies to the other as well.
+For the vehicle TPP camera use `fov.TPP()` (see [Vehicle TPP camera helpers](#vehicle-tpp-camera-helpers)). Both cameras share the locked value, so a `ForceFOV()` on one of them while locked applies to the other as well.
 
 #### Which call to use
 
@@ -331,8 +331,8 @@ public func IsPendingSchedulerActive() -> Bool
 
 `PendingSetFOV()` temporarily unlocks the FOV so that a following `SetFOV()` can apply, waits until the FOV is stable and locks again. It works for one owner at a time. The lock of the given ID, `"Default"` without one, is released and taken again afterwards, and it only starts while that ID is the only lock owner. Otherwise it returns `false`. The camera objects from `FovControl.Init()` offer it with their ID as well. It still works, but scenes can override the FOV during its unlock window. Use `ForceFOV()` / `ForceDisplayFOV()` instead (see [Migrating from PendingSetFOV](#migrating-from-pendingsetfov)). `IsPendingSchedulerActive()` returns whether such a window is currently open.
 
-### Optional Codeware integration
-If **Codeware** is present, light helpers give access to the **vehicle TPP** camera from both `PlayerPuppet` and `VehicleComponent`.
+### Vehicle TPP camera helpers
+Light helpers give access to the **vehicle TPP** camera from both `PlayerPuppet` and `VehicleComponent`.
 
 ```julia
 @addMethod(PlayerPuppet)
@@ -342,7 +342,7 @@ public func GetTPPCameraComponent() -> wref<vehicleTPPCameraComponent>
 public func GetCameraComponent() -> wref<vehicleTPPCameraComponent>
 ```
 
-These helpers only exist with Codeware, so a mod that uses them lists Codeware as its own requirement. FovControl itself works without Codeware, only `fov.TPP()` finds no camera then. `GetTPPCameraComponent()` follows the same usage pattern as `GetFPPCameraComponent()`.
+FOV Control learns the camera the first time the game uses it in a vehicle, so the helpers and `fov.TPP()` return no camera before that. `GetTPPCameraComponent()` follows the same usage pattern as `GetFPPCameraComponent()`.
 
 ```lua
 local player = Game.GetPlayer()
@@ -362,7 +362,7 @@ if player then
 end
 ```
 
-Both variants set the internal engine FOV to `68.2379837` (display `100`) for the vehicle TPP camera. Variant A also works when no vehicle is mounted.
+Both variants set the internal engine FOV to `68.2379837` (display `100`) for the vehicle TPP camera. Variant A keeps working after leaving the vehicle.
 
 ---
 
@@ -375,7 +375,6 @@ Both variants set the internal engine FOV to `68.2379837` (display `100`) for th
 
 **Optional**
 - [Cyber Engine Tweaks](https://github.com/maximegmd/CyberEngineTweaks) for quick testing
-- [Codeware](https://github.com/psiberx/cp2077-codeware) (for the vehicle TPP camera helpers)
 
 ### For developers (to build from source)
 - [CMake ≥ 3.25](https://cmake.org/cmake/help/v3.25/release/3.25.html)

@@ -19,6 +19,7 @@
 #include <RED4ext/Scripting/Natives/ScriptGameInstance.hpp>
 #include <RED4ext/GameStates.hpp>
 #include <RED4ext/Handle.hpp>
+#include <algorithm>
 #include <atomic>
 #include <cstdarg>
 #include <cstdint>
@@ -135,7 +136,6 @@ namespace
     // the next load or a reset.
     constexpr size_t kUpdateWeightOffset = 0x2B8;
     constexpr size_t kBlendWeightOffset = 0x2B4;
-    constexpr size_t kRenderDataOffset = 0x360;
 
     // Trampoline that runs the displaced store and continues in the camera update.
     void *g_fovResolveOriginal = nullptr;
@@ -396,7 +396,53 @@ namespace
     // FOV on every read like the vehicle TPP camera, so the TPP getter hook picks it up there.
     std::atomic<bool> g_braindanceActive = false;
     std::atomic<bool> g_braindancePlayback = false;
-    std::atomic<void *> g_braindanceCamera = nullptr;
+
+    // A camera the TPP getter hook has read. The weak reference reads as null once the game destroys
+    // the camera, for example when a save is loaded, instead of pointing to freed memory.
+    struct TrackedCamera
+    {
+        std::atomic<void *> component = nullptr;
+        WeakHandle<IScriptable> handle;
+        std::atomic_flag guard = ATOMIC_FLAG_INIT;
+    };
+
+    // Never freed, because destroying a weak reference at process
+    // exit would touch the game's freed reference counts.
+    TrackedCamera &g_vehicleCamera = *new TrackedCamera;
+    TrackedCamera &g_braindanceCamera = *new TrackedCamera;
+
+    /// Remember a camera, or forget it with nullptr. Only a different camera takes the lock.
+    /// \param slot Tracked camera to update.
+    /// \param component Camera component, or nullptr.
+    void SetTrackedCamera(TrackedCamera &slot, void *component)
+    {
+        if (slot.component.load(std::memory_order_relaxed) == component)
+            return;
+
+        while (slot.guard.test_and_set(std::memory_order_acquire))
+            YieldProcessor();
+
+        slot.component.store(component, std::memory_order_relaxed);
+        if (component)
+            slot.handle = reinterpret_cast<const WeakHandle<IScriptable> &>(static_cast<IScriptable *>(component)->ref);
+        else
+            slot.handle.Reset();
+
+        slot.guard.clear(std::memory_order_release);
+    }
+
+    /// Get a remembered camera while the game still keeps it.
+    /// \param slot Tracked camera.
+    /// \return The camera, or an empty handle.
+    Handle<IScriptable> GetTrackedCamera(TrackedCamera &slot)
+    {
+        while (slot.guard.test_and_set(std::memory_order_acquire))
+            YieldProcessor();
+
+        Handle<IScriptable> camera = slot.handle.Lock();
+        slot.guard.clear(std::memory_order_release);
+        return camera;
+    }
 
     /// Look up the camera classes the plugin tells apart, once.
     void LoadCameraClasses()
@@ -418,24 +464,32 @@ namespace
     {
         LoadCameraClasses();
         if (g_braindancePlayback.load(std::memory_order_relaxed) &&
-            component == g_braindanceCamera.load(std::memory_order_relaxed))
+            component == g_braindanceCamera.component.load(std::memory_order_relaxed))
             return true;
 
         auto *type = static_cast<IScriptable *>(component)->GetType();
         return (g_fppCameraClass && type->IsA(g_fppCameraClass)) || (g_tppCameraClass && type->IsA(g_tppCameraClass));
     }
 
-    /// Remember the camera a braindance plays back through. While playback runs,
-    /// the plain gameCameraComponent the TPP getter hook reads is that camera.
+    /// Remember the cameras the TPP getter hook reads. The vehicle TPP camera belongs to the player,
+    /// and while braindance playback runs, the plain gameCameraComponent it reads is the playback
+    /// camera. Scripts get both back without enumerating the player's components.
     /// \param component Camera component whose FOV is read.
-    void TrackBraindanceCamera(void *component)
+    void TrackCamera(void *component)
     {
-        if (!g_braindancePlayback.load(std::memory_order_relaxed) || !component)
+        if (!component)
+            return;
+
+        if (component == g_vehicleCamera.component.load(std::memory_order_relaxed))
             return;
 
         LoadCameraClasses();
-        if (g_plainCameraClass && static_cast<IScriptable *>(component)->GetType() == g_plainCameraClass)
-            g_braindanceCamera.store(component, std::memory_order_relaxed);
+        auto *type = static_cast<IScriptable *>(component)->GetType();
+        const bool playback = g_braindancePlayback.load(std::memory_order_relaxed);
+        if (g_tppCameraClass && type->IsA(g_tppCameraClass))
+            SetTrackedCamera(g_vehicleCamera, component);
+        else if (playback && g_plainCameraClass && type == g_plainCameraClass)
+            SetTrackedCamera(g_braindanceCamera, component);
     }
 
     CClass *g_baseCameraClass = nullptr;
@@ -605,7 +659,7 @@ namespace
     extern "C" float TppGetFovDetour(void *component)
     {
         const float fov = g_tppGetFovOriginal(component);
-        TrackBraindanceCamera(component);
+        TrackCamera(component);
         if (!g_locked.load(std::memory_order_relaxed) || !component || !IsPlayerCamera(component))
             return fov;
 
@@ -1448,12 +1502,14 @@ namespace
             !CallVarGetter(var.GetPtr(), "GetMaxValue", max) || !CallVarGetter(var.GetPtr(), "GetStepValue", step))
             return nullptr;
 
-        auto *native = *reinterpret_cast<uint8_t **>(reinterpret_cast<uint8_t *>(var.GetPtr()) + kConfigVarNativeOffset);
+        auto *wrapper = reinterpret_cast<uint8_t *>(var.GetPtr());
+        auto *native = *reinterpret_cast<uint8_t **>(wrapper + kConfigVarNativeOffset);
         if (!native)
             return nullptr;
 
         float *found = nullptr;
-        for (size_t offset = kConfigVarScanStart; offset + 3 * sizeof(float) <= kConfigVarScanEnd; offset += sizeof(float))
+        constexpr size_t kRangeSize = 3 * sizeof(float);
+        for (size_t offset = kConfigVarScanStart; offset + kRangeSize <= kConfigVarScanEnd; offset += sizeof(float))
         {
             auto *range = reinterpret_cast<float *>(native + offset);
             if (range[0] != min || range[1] != max || range[2] != step)
@@ -1476,8 +1532,8 @@ namespace
         if (min != min || max != max)
             return false;
 
-        min = min < kSettingsRangeLowest ? kSettingsRangeLowest : (min > kSettingsRangeHighest ? kSettingsRangeHighest : min);
-        max = max < kSettingsRangeLowest ? kSettingsRangeLowest : (max > kSettingsRangeHighest ? kSettingsRangeHighest : max);
+        min = std::clamp(min, kSettingsRangeLowest, kSettingsRangeHighest);
+        max = std::clamp(max, kSettingsRangeLowest, kSettingsRangeHighest);
         return min < max;
     }
 
@@ -1703,8 +1759,9 @@ namespace
     /// \return true if the original range is in place.
     bool ResetSettingsFovRange()
     {
-        const bool restored = g_hasSettingsOriginal ? ApplySettingsFovRange(g_settingsOriginalMin, g_settingsOriginalMax)
-                                                    : LocateFovSettingRange() != nullptr;
+        const bool restored = g_hasSettingsOriginal
+                                  ? ApplySettingsFovRange(g_settingsOriginalMin, g_settingsOriginalMax)
+                                  : LocateFovSettingRange() != nullptr;
         if (!restored)
             return false;
 
@@ -1844,7 +1901,7 @@ namespace
             Log(false, "Braindance %s", !active ? "ended" : (playback ? "playback" : "editing"));
 
         if (!playback)
-            g_braindanceCamera.store(nullptr, std::memory_order_relaxed);
+            SetTrackedCamera(g_braindanceCamera, nullptr);
     }
 
     /// Tell whether a braindance runs, in playback or in the editing mode.
@@ -1854,22 +1911,21 @@ namespace
     }
 
     /// REDscript wrapper for `ref<CameraComponent> GetBraindanceCamera()`. Returns the camera a
-    /// braindance plays back through, or null outside playback. The handle comes from the
-    /// component's own weak reference, so the game keeps owning it.
+    /// braindance plays back through, or null outside playback.
     void RS_GetBraindanceCamera(IScriptable *, CStackFrame *frame, Handle<IScriptable> *out, const rtti::IType *)
     {
         frame->code++;
-        if (!out)
-            return;
+        if (out && g_braindancePlayback.load(std::memory_order_relaxed))
+            *out = GetTrackedCamera(g_braindanceCamera);
+    }
 
-        auto *component = static_cast<IScriptable *>(g_braindanceCamera.load(std::memory_order_relaxed));
-        if (!g_braindancePlayback.load(std::memory_order_relaxed) || !component)
-            return;
-
-        // The component is an IScriptable, so its weak self reference can be read as one.
-        const Handle<IScriptable> strong(reinterpret_cast<const WeakHandle<IScriptable> &>(component->ref));
-        if (strong)
-            *out = strong;
+    /// REDscript wrapper for `ref<vehicleTPPCameraComponent> GetVehicleCamera()`. Returns the player's
+    /// vehicle TPP camera once the game has used it, or null before.
+    void RS_GetVehicleCamera(IScriptable *, CStackFrame *frame, Handle<IScriptable> *out, const rtti::IType *)
+    {
+        frame->code++;
+        if (out)
+            *out = GetTrackedCamera(g_vehicleCamera);
     }
 
     /// REDscript wrapper for `String Version()`.
@@ -1987,6 +2043,11 @@ namespace
                                                 &RS_GetBraindanceCamera, flags);
         bc->SetReturnType("handle:gameCameraComponent");
         s_type.RegisterFunction(bc);
+
+        auto *vc = CClassStaticFunction::Create(&s_type, "GetVehicleCamera", "GetVehicleCamera", &RS_GetVehicleCamera,
+                                                flags);
+        vc->SetReturnType("handle:vehicleTPPCameraComponent");
+        s_type.RegisterFunction(vc);
 
         auto *sr = CClassStaticFunction::Create(&s_type, "SetSettingsFOVRange", "SetSettingsFOVRange",
                                                 &RS_SetSettingsFovRange, flags);
